@@ -508,7 +508,12 @@ pub fn serve(path: &str, port: u16) {
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) | 1;
     let mut e = Engine { gpu, tk, seats: (0..seats).map(|_| Seat::default()).collect(), count: 0, seed };
     let listener = TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|err| panic!("port {port}: {err}"));
-    eprintln!("kgpu: {} ready after {:.1} s, {:.1} GiB of weights on the graphics processor, {} conversations at once; listening on 127.0.0.1:{}", NAME, t.elapsed().as_secs_f64(), bytes as f64 / 1073741824.0, seats, port);
+    let reads = match (e.gpu.tensor, e.gpu.half) {
+        (true, true) => "questions read with 16-bit matrix products",
+        (true, false) => "questions read with 32-bit matrix products",
+        _ => "questions read the older way",
+    };
+    eprintln!("kgpu: {} ready after {:.1} s, {:.1} GiB of weights on the graphics processor, {} conversations at once, {}; listening on 127.0.0.1:{}", NAME, t.elapsed().as_secs_f64(), bytes as f64 / 1073741824.0, seats, reads, port);
     let (jobs, asked) = mpsc::channel::<Job>();
     std::thread::spawn(move || {
         for stream in listener.incoming() {

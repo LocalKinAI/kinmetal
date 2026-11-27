@@ -642,7 +642,7 @@ fn ornith_check(path: &str, message: &str) {
         ids.truncate(n.max(1));
     }
     let t = Instant::now();
-    let gpu = ornith_gpu::Ornith::load(&g, 256, 1);
+    let gpu = ornith_gpu::Ornith::load(&g, (ids.len() + 1).max(256), 1);
     eprintln!("[{:.1} GiB of weights on the graphics processor after {:.1} s; prompt {} tokens]", gpu.bytes as f64 / 1073741824.0, t.elapsed().as_secs_f64(), ids.len());
     let mut r = ornith::Ref::new(&g);
     let last = ids.len() - 1;
@@ -759,6 +759,16 @@ fn ornith_write(path: &str, message: &str, n: usize) {
                 gpu.token(enc, 0, i, i, i + 1 == ids.len(), true);
             }
         });
+    }
+    if std::env::var("KGPU_TOP").is_ok() {
+        // the five likeliest first words and their shares
+        let l = gpu.logits();
+        let mut idx: Vec<usize> = (0..l.len()).collect();
+        idx.sort_by(|x, y| l[*y].partial_cmp(&l[*x]).unwrap());
+        let max = l[idx[0]];
+        let sum: f64 = l.iter().map(|v| ((*v - max) as f64).exp()).sum();
+        let top: Vec<String> = idx[..5].iter().map(|&i| format!("{:?} {:.4}", tk.tokens[i], ((l[i] - max) as f64).exp() / sum)).collect();
+        eprintln!("  first word: {}", top.join(" | "));
     }
     let prompt_s = t1.elapsed().as_secs_f64();
     let t2 = Instant::now();

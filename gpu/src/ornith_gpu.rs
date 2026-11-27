@@ -621,6 +621,9 @@ fn size(n: u64) -> MTLSize {
 impl Ornith {
     /// `slots`: how many conversations it can keep at once (each has its own state, keys and values, and tokens).
     pub fn load(g: &Gguf, n_ctx: usize, slots: usize) -> Ornith {
+        // Reading in batches goes over the tokens kept 32 and 64 at a time (attention's scores, the squares of a
+        // product): a conversation's room is a whole number of those, or the last ones would be written past it.
+        let n_ctx = n_ctx.next_multiple_of(64);
         let c = Cfg::read(g);
         assert!(c.k_dim == 128 && c.v_dim % 32 == 0 && c.v_dim <= 1024 && c.hd % 32 == 0 && 1024 % c.hd == 0 && c.n_exp == 256 && c.n_used <= 16 && c.d % 256 == 0 && c.ff_exp % 256 == 0 && c.d_conv == 4 && n_ctx <= 2048, "sizes this build cannot run");
         let dev = Device::system_default().expect("no graphics processor");
@@ -630,6 +633,12 @@ impl Ornith {
             .then(|| dev.new_library_with_source(&format!("#define KGPU_TENSOR 1\n{src}"), &crate::bench::metal4()).ok())
             .flatten();
         let tensor = four.is_some();
+        // The batch product as 16-bit numbers where the chip has units made for them: Apple's M5 and A19 on, known
+        // by name as llama.cpp knows them (there a long question is read nearly twice as fast; on an M3 a tenth
+        // faster). It moves the numbers after a layer by a hundredth and the words of a reply with them, as it
+        // does for every engine that multiplies so. KGPU_HALF=1 or 0 says it outright.
+        let made_for_half = ["M5", "M6", "A19", "A20"].iter().any(|n| dev.name().contains(n));
+        let half = tensor && std::env::var("KGPU_HALF").map_or(made_for_half, |v| v == "1");
         let lib = four.unwrap_or_else(|| dev.new_library_with_source(&src, &CompileOptions::new()).expect("the graphics processor's program"));
         let mut k = HashMap::new();
         if tensor {
@@ -753,7 +762,7 @@ impl Ornith {
             tok: room(slots * n_ctx),
             slots,
             tensor,
-            half: std::env::var("KGPU_HALF").map_or(false, |v| v == "1"),
+            half,
             hs: n_state * 3 * c.conv_dim(),
             ss: n_state * c.v_heads * c.v_dim * c.k_dim,
             ks: n_attn * c.n_kv * n_ctx * c.hd,
