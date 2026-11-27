@@ -11,3 +11,4 @@ path = "src/main.rs"
 kinfer-core = { path = "../infer" }
 metal = "0.32"
 objc = "0.2"
+foreign-types = "0.5"

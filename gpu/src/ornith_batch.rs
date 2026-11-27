@@ -13,6 +13,11 @@ pub fn batch_max() -> usize {
 }
 
 pub const SRC: &str = r#"
+#ifdef KGPU_TENSOR
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#endif
+
 struct Bp {
     uint ty, rows, cols, wbase;      // a matrix: its kind (0: 4 bits, 1: 6 bits, 2: floats), rows, numbers a row, where its first row begins
     uint nt, xs, ys, yoff;           // tokens in the batch; floats from one token's vector to the next (in, out); where a token's result begins in its stretch
@@ -60,6 +65,117 @@ static inline void weights8(uint ty, const device uchar *W, const device uint *W
     }
 }
 
+#ifdef KGPU_TENSOR
+// A matrix times a batch of vectors, with Metal 4's matrix products (on the M3 Ultra four times the 8 x 8
+// products of the version below at the multiplying itself, and what an M5 has units of its own for). A group of
+// 128 threads has 64 rows and 32 of the vectors. The row is gone along 32 numbers at a time: the threads put
+// their 64 x 32 weights and the vectors' 32 x 32 numbers where all of the group can read them, and the group
+// multiplies them as two products of 64 x 16 (the second left out when the square has 16 vectors or fewer).
+// T: the numbers the two are multiplied as (float, or half: quicker on an M5, and less exact); the sums are
+// floats either way.
+//
+// The vectors are the batch's tokens, one each (and `slot` says which of a token's nine places is read and
+// written, for the expert every token goes through). Or, with flag 4, the matrix is one of many experts' (the
+// third number of the group's place says which) and its vectors are those of the tokens that picked that expert,
+// from the list `group_b` made: an entry of it is token * 16 + which of the token's picks.
+template <typename T>
+static inline void gemm_t(constant Bp &p, const device uchar *W, const device uint *W4, const device float *WF,
+                          const device float4 *x, device float *y, const device uint *cnt, const device uint *list,
+                          const device uint *table, uint3 tg, ushort t,
+                          threadgroup T *sa, threadgroup T *sb, threadgroup float *sc) {
+    constexpr int NR0 = 64, NR1H = 16, NK = 32;
+    bool listed = (p.flags & 4) != 0;
+    // with lists, the group's place along the vectors is a place in the table `tiles_b` made: which expert, and
+    // which 32 of the vectors on its list (the groups past the table's end have nothing to do)
+    if (listed && tg.x >= cnt[256]) return;
+    uint e = listed ? table[tg.x] / 64 : 0;
+    uint col0 = (listed ? table[tg.x] % 64 : tg.x) * 32, row0 = tg.y * NR0;
+    uint ncols = listed ? cnt[e] : p.nt;
+    if (col0 >= ncols) return;
+    uint rmine = t / 2, rpart = (t % 2) * 16;   // this thread's row of the 64, and its 16 of the 32 weights
+    uint vmine = t / 4, vpart = (t % 4) * 8;    // its vector of the 32, and its 8 of the 32 numbers
+    bool rlive = row0 + rmine < p.rows, vlive = col0 + vmine < ncols;
+    uint ent = !vlive ? 0 : listed ? list[e * p.cap + col0 + vmine] : (col0 + vmine) * 16 + p.slot;
+    uint xv = ((ent / 16) * p.xs + (ent % 16) * p.xss + p.xoff) / 4;
+    uint row = e * p.rows + row0 + rmine;
+    bool hi = col0 + NR1H < ncols;
+
+    auto tA = tensor<threadgroup T, dextents<int32_t, 2>, tensor_inline>(sa, dextents<int32_t, 2>(NK, NR0));
+    auto tB0 = tensor<threadgroup T, dextents<int32_t, 2>, tensor_inline>(sb, dextents<int32_t, 2>(NK, NR1H));
+    auto tB1 = tensor<threadgroup T, dextents<int32_t, 2>, tensor_inline>(sb + NR1H * NK, dextents<int32_t, 2>(NK, NR1H));
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(NR1H, NR0, NK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<4>> mm;
+    auto cT0 = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tB0), float>();
+    auto cT1 = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tB1), float>();
+
+    for (uint k0 = 0; k0 < p.cols; k0 += NK) {
+        float4 w0 = float4(0.0f), w1 = w0, w2 = w0, w3 = w0;
+        if (rlive) {
+            weights8(p.ty, W, W4, WF, p.wbase, row, p.cols, k0 + rpart, p.padz, w0, w1);
+            weights8(p.ty, W, W4, WF, p.wbase, row, p.cols, k0 + rpart + 8, p.padz, w2, w3);
+        }
+        float4 b0 = vlive ? x[xv + (k0 + vpart) / 4] : float4(0.0f), b1 = vlive ? x[xv + (k0 + vpart) / 4 + 1] : float4(0.0f);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup T *a = sa + rmine * NK + rpart;
+        a[0] = T(w0.x); a[1] = T(w0.y); a[2] = T(w0.z); a[3] = T(w0.w);
+        a[4] = T(w1.x); a[5] = T(w1.y); a[6] = T(w1.z); a[7] = T(w1.w);
+        a[8] = T(w2.x); a[9] = T(w2.y); a[10] = T(w2.z); a[11] = T(w2.w);
+        a[12] = T(w3.x); a[13] = T(w3.y); a[14] = T(w3.z); a[15] = T(w3.w);
+        threadgroup T *b = sb + vmine * NK + vpart;
+        b[0] = T(b0.x); b[1] = T(b0.y); b[2] = T(b0.z); b[3] = T(b0.w);
+        b[4] = T(b1.x); b[5] = T(b1.y); b[6] = T(b1.z); b[7] = T(b1.w);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto sA = tA.slice(0, 0);
+        auto sB0 = tB0.slice(0, 0);
+        mm.run(sB0, sA, cT0);
+        if (hi) {
+            auto sB1 = tB1.slice(0, 0);
+            mm.run(sB1, sA, cT1);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto tC0 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc, dextents<int32_t, 2>(NR0, NR1H));
+    cT0.store(tC0);
+    if (hi) {
+        auto tC1 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc + NR1H * NR0, dextents<int32_t, 2>(NR0, NR1H));
+        cT1.store(tC1);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!rlive) return;
+    // the thread's row for 16 of the vectors
+    for (uint i = 0; i < 16; i++) {
+        uint col = col0 + rpart + i;
+        if (col < ncols) {
+            uint en = listed ? list[e * p.cap + col] : col * 16 + p.slot;
+            uint o = (en / 16) * p.ys + (en % 16) * p.yss + p.yoff + row0 + rmine;
+            float v = sc[(rpart + i) * NR0 + rmine];
+            if (p.flags & 2) v += y[o];
+            y[o] = v;
+        }
+    }
+}
+
+kernel void gemm(constant Bp &p [[buffer(0)]], const device uchar *W [[buffer(1)]], const device uint *W4 [[buffer(2)]],
+                 const device float *WF [[buffer(3)]], const device float4 *x [[buffer(4)]], device float *y [[buffer(5)]],
+                 const device uint *cnt [[buffer(6)]], const device uint *list [[buffer(7)]], const device uint *table [[buffer(8)]],
+                 uint3 tg [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]]) {
+    threadgroup float sa[2048];
+    threadgroup float sb[1024];
+    threadgroup float sc[2048];
+    gemm_t<float>(p, W, W4, WF, x, y, cnt, list, table, tg, t, sa, sb, sc);
+}
+
+kernel void gemm_h(constant Bp &p [[buffer(0)]], const device uchar *W [[buffer(1)]], const device uint *W4 [[buffer(2)]],
+                   const device float *WF [[buffer(3)]], const device float4 *x [[buffer(4)]], device float *y [[buffer(5)]],
+                   const device uint *cnt [[buffer(6)]], const device uint *list [[buffer(7)]], const device uint *table [[buffer(8)]],
+                   uint3 tg [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]]) {
+    threadgroup half sa[2048];
+    threadgroup half sb[1024];
+    threadgroup float sc[2048];
+    gemm_t<half>(p, W, W4, WF, x, y, cnt, list, table, tg, t, sa, sb, sc);
+}
+#else
 // A matrix times a batch of vectors. A group of 128 threads has 32 rows and 32 of the vectors. The row is gone
 // along 32 numbers at a time: the threads put their 32 x 32 weights (as floats) and the vectors' 32 x 32 numbers
 // where all of the group can read them, and each of the group's four smaller groups multiplies a 16 x 16 quarter
@@ -138,6 +254,7 @@ kernel void gemm(constant Bp &p [[buffer(0)]], const device uchar *W [[buffer(1)
         }
     }
 }
+#endif
 
 // A piece of a row (64 weights, as `unit_q4k` and `unit_q6k` take them) times NV vectors: the weights are read
 // and made floats once, and each vector keeps one sum of four (more would not fit in a thread's registers). NV
@@ -153,11 +270,14 @@ static inline void unit_q4k_n(const device uchar *W, const device uint *W4, cons
     float d = half_at(W + blk), dm = half_at(W + blk + 2);
     float s0 = d * sc0, o0 = dm * m0, s1 = d * sc1, o1 = dm * m1;
     uint w4 = (blk + 16 + c * 32) / 4;
+    float4 a[NV];
+    for (int t = 0; t < NV; t++) a[t] = acc[t];
     for (uint l = 0; l < 8; l++) {
         uint v = W4[w4 + l];
         float4 lo = float4(as_type<uchar4>(v & 0x0F0F0F0Fu)) * s0 - o0, hi = float4(as_type<uchar4>((v >> 4) & 0x0F0F0F0Fu)) * s1 - o1;
-        for (int t = 0; t < NV; t++) acc[t] += lo * x[t * xs4 + pr * 16 + l] + hi * x[t * xs4 + pr * 16 + 8 + l];
+        for (int t = 0; t < NV; t++) a[t] += lo * x[t * xs4 + pr * 16 + l] + hi * x[t * xs4 + pr * 16 + 8 + l];
     }
+    for (int t = 0; t < NV; t++) acc[t] = a[t];
 }
 
 template <int NV>
@@ -171,6 +291,8 @@ static inline void unit_q6k_n(const device uchar *W, const device uint *W4, cons
     const device uchar *sc = W + blk + 192 + n * 8 + lh;
     float d = half_at(W + blk + 208);
     float s1 = d * float(as_type<char>(sc[0])), s2 = d * float(as_type<char>(sc[2])), s3 = d * float(as_type<char>(sc[4])), s4 = d * float(as_type<char>(sc[6]));
+    float4 sum[NV];
+    for (int t = 0; t < NV; t++) sum[t] = acc[t];
     for (uint i = 0; i < 4; i++) {
         uint a = W4[ql + i], b = W4[ql + 8 + i], h = W4[qh + i];
         float4 w1 = (float4(as_type<uchar4>((a & lo) | ((h & two) << 4))) - 32.0f) * s1;
@@ -179,9 +301,10 @@ static inline void unit_q6k_n(const device uchar *W, const device uint *W4, cons
         float4 w4 = (float4(as_type<uchar4>(((b >> 4) & lo) | (((h >> 6) & two) << 4))) - 32.0f) * s4;
         for (int t = 0; t < NV; t++) {
             const device float4 *xv = x + t * xs4 + xb + i;
-            acc[t] += w1 * xv[0] + w2 * xv[8] + w3 * xv[16] + w4 * xv[24];
+            sum[t] += w1 * xv[0] + w2 * xv[8] + w3 * xv[16] + w4 * xv[24];
         }
     }
+    for (int t = 0; t < NV; t++) acc[t] = sum[t];
 }
 
 // A matrix times a few vectors (the tokens of a few conversations): 32 threads to a row as in the single-token
@@ -318,6 +441,22 @@ kernel void norm_b(constant Bp &p [[buffer(0)]], const device float *x [[buffer(
     for (uint k = 0; k < 32; k++) ss += part[k];
     float s = 1.0f / sqrt(ss / float(p.d) + p.eps);
     for (uint k = i; k < p.d; k += 1024) h[tg.x * p.ys + k] = xv[k] * s * F[p.f0 + k];
+}
+
+// h = x through a norm for a few tokens: 32 threads a token, a thread with every 32nd four of its numbers, no
+// waiting for one another. Tried in place of `norm_b` for a few conversations and SLOWER on the M3 Ultra (4
+// together 232 tok/s against 248: a thread's loop of 16 is dearer than 1,024 threads and a barrier); used only
+// with KGPU_NORM_R=1.
+kernel void norm_r(constant Bp &p [[buffer(0)]], const device float4 *x [[buffer(1)]], const device float4 *F4 [[buffer(2)]],
+                   device float4 *h [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]],
+                   ushort ti [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    uint t = tg.x * p.sgs + sg;
+    if (t >= p.nt) return;
+    const device float4 *xv = x + t * (p.xs / 4);
+    float ss = 0.0f;
+    for (uint k = ti; k < p.d / 4; k += 32) ss += dot(xv[k], xv[k]);
+    float s = 1.0f / sqrt(simd_sum(ss) / float(p.d) + p.eps);
+    for (uint k = ti; k < p.d / 4; k += 32) h[t * (p.ys / 4) + k] = xv[k] * s * F4[p.f0 / 4 + k];
 }
 
 // a state layer's small convolution, for every token of the batch: this token's q-k-v and the three before it
@@ -640,7 +779,7 @@ kernel void down_b(constant Bp &p [[buffer(0)]], const device uchar *DE [[buffer
 }
 "#;
 
-pub const KERNELS: [&str; 28] = ["nop_b", "delta_r", "mvr1", "mvr2", "mvr3", "mvr4", "mvr6", "mvr8", "attsm_b", "attgate_b", "tiles_b", "gemm", "clear_b", "group_b", "silu_mul_b", "slotsum_b", "embed_b", "norm_b", "conv_b", "keep_b", "delta_b", "normgate_b", "aprep_b", "attend_b", "shgate_b", "route2_b", "gateup_b", "down_b"];
+pub const KERNELS: [&str; 29] = ["nop_b", "delta_r", "norm_r", "mvr1", "mvr2", "mvr3", "mvr4", "mvr6", "mvr8", "attsm_b", "attgate_b", "tiles_b", "gemm", "clear_b", "group_b", "silu_mul_b", "slotsum_b", "embed_b", "norm_b", "conv_b", "keep_b", "delta_b", "normgate_b", "aprep_b", "attend_b", "shgate_b", "route2_b", "gateup_b", "down_b"];
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -842,7 +981,8 @@ impl Ornith {
         if b.flags & 8 != 0 {
             // a few conversations' tokens: a row to 32 threads, its weights read once for all of them
             assert!(p.nt as usize <= TOGETHER && cols % 256 == 0 && wbase % 4 == 0 && x.1 % 4 == 0);
-            let rps = if rows > 100_000 { self.out_rps } else { 1 };
+            let env = |name: &str, or: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
+            let rps = if rows > 100_000 { env("KGPU_MVR_OUT", self.out_rps) } else { env("KGPU_MVR_RPS", 1).min((rows as u64 / 64).max(1)) };
             let p = Bp { pady: rps as u32, sgs: 2, ..p };
             let kernel = ["mvr1", "mvr2", "mvr3", "mvr4", "mvr6", "mvr6", "mvr8", "mvr8"][p.nt as usize - 1];
             self.bset(enc, kernel, &p, &[(1, buf), (2, buf), (3, &self.f), (4, x.0), (5, y.0)]);
@@ -861,15 +1001,23 @@ impl Ornith {
     }
 
     fn gemm_go(&self, enc: &ComputeCommandEncoderRef, p: &Bp, w: &Buffer, wf: &Buffer, x: &Buffer, y: &Buffer, experts: usize) {
-        assert!(p.rows % 32 == 0 && p.cols % 32 == 0, "a matrix the batch product cannot cut into its squares");
-        self.bset(enc, "gemm", p, &[(1, w), (2, w), (3, wf), (4, x), (5, y), (6, &self.batch.cnt), (7, &self.batch.list), (8, &self.batch.table)]);
+        // rows to a group of threads: 64 with Metal 4's products (a last group may have fewer), else 32
+        let tall = if self.tensor { 64 } else { 32 };
+        assert!((self.tensor || p.rows % 32 == 0) && p.cols % 32 == 0, "a matrix the batch product cannot cut into its squares");
+        let kernel = if self.tensor && self.half { "gemm_h" } else { "gemm" };
+        self.bset(enc, kernel, p, &[(1, w), (2, w), (3, wf), (4, x), (5, y), (6, &self.batch.cnt), (7, &self.batch.list), (8, &self.batch.table)]);
         // along the vectors: the batch's tokens in 32s, or (with lists) as many squares as the table can hold
         let across = if experts > 1 { (p.nt as u64 * self.c.n_used as u64) / 32 + experts as u64 } else { (p.nt as u64).div_ceil(32) };
-        enc.dispatch_thread_groups(MTLSize { width: across, height: p.rows as u64 / 32, depth: 1 }, size(128, 1));
+        enc.dispatch_thread_groups(MTLSize { width: across, height: (p.rows as u64).div_ceil(tall), depth: 1 }, size(128, 1));
     }
 
     fn norm_b(&self, enc: &ComputeCommandEncoderRef, b: &Bp, weights: u32) {
         let (d, w) = (self.c.d as u32, &self.batch);
+        if b.flags & 8 != 0 && weights % 4 == 0 && std::env::var("KGPU_NORM_R").map_or(false, |v| v == "1") {
+            self.bset(enc, "norm_r", &Bp { f0: weights, xs: d, ys: d, ..*b }, &[(1, &w.x), (2, &self.f), (3, &w.h)]);
+            self.brows(enc, b.nt as usize);
+            return;
+        }
         self.bset(enc, "norm_b", &Bp { f0: weights, xs: d, ys: d, ..*b }, &[(1, &w.x), (2, &self.f), (3, &w.h)]);
         enc.dispatch_thread_groups(size(b.nt as u64, 1), size(1024, 1));
     }

@@ -6,7 +6,7 @@ import json, os, re, subprocess, sys, time, threading, urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 KGPU = os.path.join(HERE, "..", "target", "release", "kgpu")
 MODEL = os.path.expanduser("~/.kinfer/models/ornith-1.5-35b.gguf")
-SERVERS = {"ours, kept loaded": "http://127.0.0.1:11598", "kinfer (with its draft)": "http://127.0.0.1:11590", "kinfer, drafts off": "http://127.0.0.1:11597", "ollama": "http://127.0.0.1:11434"}
+SERVERS = {"ours, kept loaded": "http://127.0.0.1:11598", "kinfer (with its draft)": "http://127.0.0.1:11590", "kinfer scratch": "http://127.0.0.1:11597", "ollama": "http://127.0.0.1:11434"}
 QUESTIONS = {
     "a story in English": "Write a long story about a lighthouse keeper and the sea.",
     "Chinese prose": "请写一篇长文，详细介绍中国的二十四节气，每个节气写一段。",

@@ -926,15 +926,27 @@ impl<'a> Model<'a> {
     }
 }
 
-/// The likeliest token.
+/// The likeliest token; of equals the first.
 pub fn greedy(logits: &[f32]) -> u32 {
-    let mut best = 0;
-    for (i, v) in logits.iter().enumerate() {
-        if *v > logits[best] {
-            best = i;
+    // The largest value first, eight running maxima at a time (a loop the compiler turns into the
+    // processor's own four-at-once compares; a vocabulary of 250,000 takes a fifth of a millisecond one
+    // by one), then the first place that holds it.
+    let mut m = [f32::NEG_INFINITY; 8];
+    let whole = logits.len() / 8 * 8;
+    for c in logits[..whole].chunks_exact(8) {
+        for i in 0..8 {
+            if c[i] > m[i] {
+                m[i] = c[i];
+            }
         }
     }
-    best as u32
+    let mut top = f32::NEG_INFINITY;
+    for v in m.iter().chain(&logits[whole..]) {
+        if *v > top {
+            top = *v;
+        }
+    }
+    logits.iter().position(|v| *v == top).unwrap_or(0) as u32
 }
 
 /// A token drawn from the likeliest: among the 40 likeliest, those that together make `top_p` of the
@@ -1109,4 +1121,30 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn greedy_is_the_first_of_the_largest() {
+        let mut l: Vec<f32> = (0..1003).map(|i| ((i * 37 % 101) as f32) * 0.25 - 7.0).collect();
+        let plain = |l: &[f32]| {
+            let mut best = 0;
+            for (i, v) in l.iter().enumerate() {
+                if *v > l[best] {
+                    best = i;
+                }
+            }
+            best as u32
+        };
+        assert_eq!(greedy(&l), plain(&l));
+        for at in [0usize, 7, 8, 500, 999, 1002] {
+            l[at] = 99.0;
+            assert_eq!(greedy(&l), plain(&l), "the largest at {at}");
+            l[at] = -50.0;
+        }
+        // equals: the first wins
+        l[640] = 77.0;
+        l[13] = 77.0;
+        assert_eq!(greedy(&l), 13);
+        assert_eq!(greedy(&[f32::NEG_INFINITY; 5]), 0);
+        assert_eq!(greedy(&[1.0, 3.0, 2.0]), 1);
+    }
+
 }

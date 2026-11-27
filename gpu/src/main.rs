@@ -10,6 +10,7 @@ use metal::*;
 use std::io::Write;
 use std::time::Instant;
 
+mod bench;
 mod big;
 mod ornith;
 mod ornith_batch;
@@ -883,7 +884,7 @@ fn main() {
         let n: usize = std::env::var("KGPU_N").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
         let msgs = &a[3..];
         let gpu = ornith_gpu::Ornith::load(&g, 1024, msgs.len());
-        let best = |l: &[f32]| (0..l.len()).fold(0, |b, i| if l[i] > l[b] { i } else { b }) as u32;
+        let best = |l: &[f32]| if std::env::var("KGPU_SLOW_PICK").is_ok() { (0..l.len()).fold(0, |b, i| if l[i] > l[b] { i } else { b }) as u32 } else { kinfer_core::model::greedy(l) };
         let (mut pos, mut next, mut text, mut live) = (Vec::new(), Vec::new(), vec![Vec::new(); msgs.len()], vec![true; msgs.len()]);
         for (slot, m) in msgs.iter().enumerate() {
             let ids = tk.encode(&ornith::prompt(m));
@@ -950,6 +951,9 @@ fn main() {
             eprintln!("   {:<14} {:>7.3} ms a step", "together", all * 1e3 / steps as f64);
         }
         return;
+    }
+    if a.len() >= 3 && a[2] == "gpubench" {
+        return bench::run();
     }
     if a.len() >= 3 && a[2] == "serve" {
         return serve::serve(&a[1], a.get(3).and_then(|v| v.parse().ok()).unwrap_or(11598));

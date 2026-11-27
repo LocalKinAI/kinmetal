@@ -603,6 +603,9 @@ pub struct Ornith {
     pub(crate) rps: [u64; 4],
     pub bytes: usize,
     pub slots: usize,
+    /// the batch product is made with Metal 4's matrix products; and as 16-bit numbers (KGPU_HALF=1)
+    pub tensor: bool,
+    pub half: bool,
     /// floats one conversation keeps: of the state layers' last q-k-v, of their matrices, of attention's keys (and values)
     pub(crate) hs: usize,
     pub(crate) ss: usize,
@@ -622,8 +625,16 @@ impl Ornith {
         assert!(c.k_dim == 128 && c.v_dim % 32 == 0 && c.v_dim <= 1024 && c.hd % 32 == 0 && 1024 % c.hd == 0 && c.n_exp == 256 && c.n_used <= 16 && c.d % 256 == 0 && c.ff_exp % 256 == 0 && c.d_conv == 4 && n_ctx <= 2048, "sizes this build cannot run");
         let dev = Device::system_default().expect("no graphics processor");
         let src = format!("#include <metal_simdgroup_matrix>\n{}\n{}", SRC, crate::ornith_batch::SRC);
-        let lib = dev.new_library_with_source(&src, &CompileOptions::new()).expect("the graphics processor's program");
+        // With Metal 4's matrix products where the machine can build them (KGPU_TENSOR=0: without).
+        let four = std::env::var("KGPU_TENSOR").map_or(true, |v| v != "0")
+            .then(|| dev.new_library_with_source(&format!("#define KGPU_TENSOR 1\n{src}"), &crate::bench::metal4()).ok())
+            .flatten();
+        let tensor = four.is_some();
+        let lib = four.unwrap_or_else(|| dev.new_library_with_source(&src, &CompileOptions::new()).expect("the graphics processor's program"));
         let mut k = HashMap::new();
+        if tensor {
+            k.insert("gemm_h", dev.new_compute_pipeline_state_with_function(&lib.get_function("gemm_h", None).unwrap()).unwrap());
+        }
         for name in ["embed", "norm", "mv", "mvn", "delta", "normgate", "aprep", "attend", "route1", "route2", "gateup", "down", "pick"] {
             k.insert(name, dev.new_compute_pipeline_state_with_function(&lib.get_function(name, None).unwrap()).unwrap());
         }
@@ -741,6 +752,8 @@ impl Ornith {
             logits: room(c.n_vocab),
             tok: room(slots * n_ctx),
             slots,
+            tensor,
+            half: std::env::var("KGPU_HALF").map_or(false, |v| v == "1"),
             hs: n_state * 3 * c.conv_dim(),
             ss: n_state * c.v_heads * c.v_dim * c.k_dim,
             ks: n_attn * c.n_kv * n_ctx * c.hd,
