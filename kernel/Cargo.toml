@@ -1,0 +1,15 @@
+[package]
+name = "kinfer-bare"
+version = "0.0.1"
+edition = "2021"
+build = "build.rs"
+
+[[bin]]
+name = "kinfer-bare"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+kinfer-core = { path = "../infer" }
+smoltcp = { version = "0.14", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp"] }

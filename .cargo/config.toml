@@ -1,0 +1,5 @@
+# The bare target is built "strict-align" by default: every load of a vector from bytes becomes sixteen
+# loads of one byte, and the model's products ran six times slower than on macOS. The kernel turns
+# unaligned access on (it is the processor's default with translation on), so the compiler may use it.
+[target.aarch64-unknown-none]
+rustflags = ["-C", "target-feature=-strict-align"]
