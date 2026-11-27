@@ -4,6 +4,9 @@ use alloc::vec::Vec;
 pub const F32: u32 = 0;
 pub const F16: u32 = 1;
 pub const Q8_0: u32 = 8;
+/// 4 and 6 bits a weight, 256 weights to a block: carried (their sizes are known), not run by the model part
+pub const Q4_K: u32 = 12;
+pub const Q6_K: u32 = 14;
 
 #[derive(Clone, Copy)]
 pub enum Value<'a> {
@@ -107,6 +110,8 @@ fn bytes(ty: u32, n: usize) -> R<usize> {
         F32 => Ok(n * 4),
         F16 => Ok(n * 2),
         Q8_0 if n % 32 == 0 => Ok(n / 32 * 34),
+        Q4_K if n % 256 == 0 => Ok(n / 256 * 144),
+        Q6_K if n % 256 == 0 => Ok(n / 256 * 210),
         _ => Err("gguf: a tensor of a kind this build does not read (F32, F16 and Q8_0 only)"),
     }
 }

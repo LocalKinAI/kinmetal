@@ -76,6 +76,9 @@ pub struct Config {
     pub n_ctx_train: usize,
     pub eps: f32,
     pub rope_base: f32,
+    /// which two numbers of a head turn together by the position: neighbours (llama's way), or a number
+    /// and the one half a head further on (Qwen's, as GPT-NeoX had it)
+    pub rope_halves: bool,
 }
 
 const BLOCK: usize = 34;
@@ -108,7 +111,9 @@ fn half_at(data: &[u8], block: usize) -> f32 {
 }
 
 impl<'a> Q8<'a> {
-    fn new(t: &Tensor<'a>) -> R<Q8<'a>> {
+    /// `lay_out`: the rows four together, where the processor has the instruction for it (a matrix
+    /// that is only looked up a row at a time needs no such thing).
+    fn new(t: &Tensor<'a>, lay_out: bool) -> R<Q8<'a>> {
         if t.ty != gguf::Q8_0 || t.dims.len() != 2 || t.dims[0] % 32 != 0 {
             return Err("model: a weight is not a Q8_0 matrix");
         }
@@ -118,7 +123,7 @@ impl<'a> Q8<'a> {
             return Err("model: a weight is not as long as its size says");
         }
         let (mut four, mut four_scale, mut scale) = (Vec::new(), Vec::new(), Vec::new());
-        if cfg!(target_arch = "aarch64") && DOTPROD.load(Relaxed) && rows % 4 == 0 {
+        if lay_out && cfg!(target_arch = "aarch64") && DOTPROD.load(Relaxed) && rows % 4 == 0 {
             four.reserve_exact(rows / 4 * nb);
             four_scale.reserve_exact(rows / 4 * nb);
             for g in 0..rows / 4 {
@@ -137,7 +142,7 @@ impl<'a> Q8<'a> {
                     four_scale.push(sc);
                 }
             }
-        } else {
+        } else if lay_out {
             scale.reserve_exact(rows * nb);
             for b in 0..rows * nb {
                 scale.push(half_at(t.data, b));
@@ -616,6 +621,10 @@ struct Layer<'a> {
     q: Q8<'a>,
     k: Q8<'a>,
     v: Q8<'a>,
+    /// what is added to each of the three products, in the families that have it (else empty)
+    q_bias: Vec<f32>,
+    k_bias: Vec<f32>,
+    v_bias: Vec<f32>,
     o: Q8<'a>,
     ffn_norm: Vec<f32>,
     gate: Q8<'a>,
@@ -661,24 +670,31 @@ pub struct Session {
 
 impl<'a> Model<'a> {
     pub fn load(g: &Gguf<'a>) -> R<Model<'a>> {
-        if g.str("general.architecture") != Some("llama") {
-            return Err("model: only the llama family is in this build");
-        }
-        let u = |k: &str| g.uint(k).map(|v| v as usize);
-        let n_embd = u("llama.embedding_length").ok_or("model: no embedding length")?;
-        let n_head = u("llama.attention.head_count").ok_or("model: no head count")?;
-        let embd = Q8::new(g.tensor("token_embd.weight").ok_or("model: no token matrix")?)?;
+        // the families whose arithmetic this is: llama's, and Qwen's (the same with three additions)
+        let arch = match g.str("general.architecture") {
+            Some(a @ ("llama" | "qwen2")) => a,
+            _ => return Err("model: only the llama and qwen2 families are in this build"),
+        };
+        let key = |k: &str| alloc::format!("{arch}.{k}");
+        let u = |k: &str| g.uint(&key(k)).map(|v| v as usize);
+        let n_embd = u("embedding_length").ok_or("model: no embedding length")?;
+        let n_head = u("attention.head_count").ok_or("model: no head count")?;
+        // with a matrix of its own for the way out, the token matrix is only looked up, a row a token:
+        // it is not laid out again
+        let own_out = g.tensor("output.weight");
+        let embd = Q8::new(g.tensor("token_embd.weight").ok_or("model: no token matrix")?, own_out.is_none())?;
         let cfg = Config {
-            n_layer: u("llama.block_count").ok_or("model: no layer count")?,
+            n_layer: u("block_count").ok_or("model: no layer count")?,
             n_embd,
-            n_ff: u("llama.feed_forward_length").ok_or("model: no feed-forward length")?,
+            n_ff: u("feed_forward_length").ok_or("model: no feed-forward length")?,
             n_head,
-            n_kv_head: u("llama.attention.head_count_kv").unwrap_or(n_head),
+            n_kv_head: u("attention.head_count_kv").unwrap_or(n_head),
             head_dim: n_embd / n_head.max(1),
             n_vocab: embd.rows,
-            n_ctx_train: u("llama.context_length").unwrap_or(2048),
-            eps: g.float("llama.attention.layer_norm_rms_epsilon").unwrap_or(1e-5) as f32,
-            rope_base: g.float("llama.rope.freq_base").unwrap_or(10000.0) as f32,
+            n_ctx_train: u("context_length").unwrap_or(2048),
+            eps: g.float(&key("attention.layer_norm_rms_epsilon")).unwrap_or(1e-5) as f32,
+            rope_base: g.float(&key("rope.freq_base")).unwrap_or(10000.0) as f32,
+            rope_halves: arch == "qwen2",
         };
         if cfg.n_head == 0 || cfg.n_kv_head == 0 || n_embd % n_head != 0 || n_head % cfg.n_kv_head != 0 || cfg.head_dim % 2 != 0
             || n_embd % 32 != 0 || cfg.n_ff % 32 != 0 || embd.cols != n_embd
@@ -693,7 +709,7 @@ impl<'a> Model<'a> {
                 use core::fmt::Write;
                 name.clear();
                 let _ = write!(name, "blk.{l}.{what}.weight");
-                let q = Q8::new(g.tensor(&name).ok_or("model: a layer's matrix is missing")?)?;
+                let q = Q8::new(g.tensor(&name).ok_or("model: a layer's matrix is missing")?, true)?;
                 if q.rows != rows || q.cols != cols {
                     return Err("model: a layer's matrix is not the size the model says");
                 }
@@ -703,10 +719,20 @@ impl<'a> Model<'a> {
             let o = t("attn_output", n_embd, n_embd)?;
             let (gate, up, down) = (t("ffn_gate", cfg.n_ff, n_embd)?, t("ffn_up", cfg.n_ff, n_embd)?, t("ffn_down", n_embd, cfg.n_ff)?);
             let norm = |what: &str| floats(g, &alloc::format!("blk.{l}.{what}.weight"), n_embd);
-            layers.push(Layer { attn_norm: norm("attn_norm")?, q, k, v, o, ffn_norm: norm("ffn_norm")?, gate, up, down });
+            let bias = |what: &str, n: usize| -> R<Vec<f32>> {
+                let name = alloc::format!("blk.{l}.{what}.bias");
+                if g.tensor(&name).is_some() { floats(g, &name, n) } else { Ok(Vec::new()) }
+            };
+            for what in ["attn_output", "ffn_gate", "ffn_up", "ffn_down"] {
+                if g.tensor(&alloc::format!("blk.{l}.{what}.bias")).is_some() {
+                    return Err("model: an addition this build does not know how to make");
+                }
+            }
+            let (q_bias, k_bias, v_bias) = (bias("attn_q", n_embd)?, bias("attn_k", kv_dim)?, bias("attn_v", kv_dim)?);
+            layers.push(Layer { attn_norm: norm("attn_norm")?, q, k, v, q_bias, k_bias, v_bias, o, ffn_norm: norm("ffn_norm")?, gate, up, down });
         }
-        let output = match g.tensor("output.weight") {
-            Some(t) => Some(Q8::new(t)?),
+        let output = match own_out {
+            Some(t) => Some(Q8::new(t, true)?),
             None => None,
         };
         Ok(Model { out_norm: floats(g, "output_norm.weight", n_embd)?, cfg, embd, layers, output, par: &Alone })
@@ -805,12 +831,22 @@ impl<'a> Model<'a> {
             theta *= theta_scale;
         }
         let turn = core::mem::take(&mut s.turn);
+        let halves = c.rope_halves;
         let rotate = |v: &mut [f32]| {
             for head in v.chunks_exact_mut(hd) {
-                for (pair, (cos, sin)) in head.chunks_exact_mut(2).zip(&turn) {
-                    let (a, b) = (pair[0], pair[1]);
-                    pair[0] = a * cos - b * sin;
-                    pair[1] = a * sin + b * cos;
+                if halves {
+                    let (lo, hi) = head.split_at_mut(hd / 2);
+                    for ((a, b), (cos, sin)) in lo.iter_mut().zip(hi.iter_mut()).zip(&turn) {
+                        let (x, y) = (*a, *b);
+                        *a = x * cos - y * sin;
+                        *b = x * sin + y * cos;
+                    }
+                } else {
+                    for (pair, (cos, sin)) in head.chunks_exact_mut(2).zip(&turn) {
+                        let (a, b) = (pair[0], pair[1]);
+                        pair[0] = a * cos - b * sin;
+                        pair[1] = a * sin + b * cos;
+                    }
                 }
             }
         };
@@ -823,6 +859,15 @@ impl<'a> Model<'a> {
             s.a_embd.set(&s.h);
             tick!(last, 0);
             mul_all(self.par, &s.a_embd, &[&layer.q, &layer.k, &layer.v], &mut [&mut s.q, &mut s.k, &mut s.v]);
+            if !layer.q_bias.is_empty() {
+                add(&mut s.q, &layer.q_bias);
+            }
+            if !layer.k_bias.is_empty() {
+                add(&mut s.k, &layer.k_bias);
+            }
+            if !layer.v_bias.is_empty() {
+                add(&mut s.v, &layer.v_bias);
+            }
             rotate(&mut s.q);
             rotate(&mut s.k);
             for kvh in 0..nkv {
@@ -978,9 +1023,9 @@ mod tests {
             let data = matrix(rows, cols, &mut seed);
             let t = Tensor { name: "t", dims: vec![cols, rows], ty: gguf::Q8_0, data: &data };
             DOTPROD.store(false, Relaxed);
-            let plain = Q8::new(&t).unwrap();
+            let plain = Q8::new(&t, true).unwrap();
             DOTPROD.store(true, Relaxed);
-            let fast = Q8::new(&t).unwrap();
+            let fast = Q8::new(&t, true).unwrap();
             assert!(plain.four.is_empty() && fast.four.len() == rows / 4 * cols / 32);
             let x: Vec<f32> = (0..cols).map(|_| (dice(&mut seed) % 2001) as f32 / 100.0 - 10.0).collect();
             let mut a = Act::new(cols);

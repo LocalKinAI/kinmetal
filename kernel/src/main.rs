@@ -28,7 +28,10 @@ const MODEL_AT: usize = 0x8000_0000;
 const MODEL_ROOM: usize = 2 << 30;
 /// Tokens of conversation kept.
 const CONTEXT: usize = 2048;
-pub const SYSTEM: &str = "You are a helpful AI assistant named SmolLM, trained by Hugging Face";
+/// What a model is told when a conversation does not begin by telling it something: the line its own
+/// template would put there (found by looking for it in the template the file carries).
+const SYSTEMS: [&str; 2] =
+    ["You are a helpful AI assistant named SmolLM, trained by Hugging Face", "You are Qwen, created by Alibaba Cloud. You are a helpful assistant."];
 
 pub use kinfer_core::api::Cost;
 
@@ -38,6 +41,8 @@ pub struct Machine<'a> {
     pub name: &'a str,
     /// the name clients call it by (smollm2:135m)
     pub tag: String,
+    /// what it is told when a conversation does not begin by telling it something
+    pub system: &'static str,
     /// the dice's state
     pub rng: u64,
     pub m: model::Model<'a>,
@@ -120,7 +125,7 @@ impl Machine<'_> {
 fn console(mc: &mut Machine, talk: &mut Vec<(String, String)>, text: &str) {
     talk.push((String::from("user"), String::from(text)));
     let turns: Vec<(&str, &str)> = talk.iter().map(|(r, t)| (r.as_str(), t.as_str())).collect();
-    let prompt = tok::chatml(Some(SYSTEM), &turns);
+    let prompt = tok::chatml(Some(mc.system), &turns);
     let mut said = Vec::new();
     let r = mc.reply(&prompt, CONTEXT, 0.0, 1.0, |piece| {
         for b in piece {
@@ -180,8 +185,18 @@ pub extern "C" fn kmain() -> ! {
     uart::wake_on_keys();
     smp::start();
     let s = m.session(CONTEXT);
-    let tag = alloc::format!("{}:{}", g.str("general.basename").unwrap_or("model"), g.str("general.size_label").unwrap_or("bare")).to_lowercase();
-    let mut mc = Machine { name: g.str("general.name").unwrap_or("model"), tag, rng: arch::ticks() | 1, m, tk, s, seen: Vec::new() };
+    // the name clients call it by: the family and the size where the file says both, else the file's own name
+    let tag = match (g.str("general.basename"), g.str("general.size_label")) {
+        (Some(base), Some(size)) => alloc::format!("{base}:{size}"),
+        _ => g.str("general.name").unwrap_or("model").replace(' ', "-"),
+    }
+    .to_lowercase();
+    let template = g.str("tokenizer.chat_template").unwrap_or("");
+    if !template.contains("<|im_start|>") {
+        println!("this model's way of writing a conversation is not the one this build writes (ChatML): its answers may be poor");
+    }
+    let system = SYSTEMS.iter().copied().find(|s| template.contains(s)).unwrap_or("You are a helpful assistant.");
+    let mut mc = Machine { name: g.str("general.name").unwrap_or("model"), tag, system, rng: arch::ticks() | 1, m, tk, s, seen: Vec::new() };
     println!(
         "model: {} ({} layers, {} wide, {} MiB), read in {:.3} s; {} processors; heap {} MiB",
         mc.name,

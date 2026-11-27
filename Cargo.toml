@@ -1,5 +1,5 @@
 [workspace]
-members = ["kernel", "infer", "cli"]
+members = ["kernel", "infer", "cli", "gpu"]
 resolver = "2"
 
 [profile.release]

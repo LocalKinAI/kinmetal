@@ -1,0 +1,13 @@
+[package]
+name = "kinfer-gpu"
+version = "0.0.1"
+edition = "2021"
+
+[[bin]]
+name = "kgpu"
+path = "src/main.rs"
+
+[dependencies]
+kinfer-core = { path = "../infer" }
+metal = "0.32"
+objc = "0.2"

@@ -2,7 +2,7 @@
 //! two ways clients ask for them (Ollama's /api/chat and /api/generate, OpenAI's /v1/chat/completions),
 //! and the few questions a client asks first (which models, which version).
 use crate::net::{Stack, PORT};
-use crate::{mmio, Machine, SYSTEM};
+use crate::{mmio, Machine};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -112,7 +112,7 @@ impl Server {
             ("GET", "/api/tags") => plain(net, "200 OK", json, api::tags(&mc.tag, self.model_bytes, &now())),
             ("GET", "/v1/models") => plain(net, "200 OK", json, api::models(&mc.tag)),
             ("POST", "/api/chat") | ("POST", "/api/generate") | ("POST", "/v1/chat/completions") => {
-                let ask = match api::ask(path, body, SYSTEM) {
+                let ask = match api::ask(path, body, mc.system) {
                     Ok(a) => a,
                     Err(e) => return plain(net, "400 Bad Request", json, format!("{{\"error\":{}}}\n", quoted(&e))),
                 };

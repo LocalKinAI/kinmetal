@@ -1,0 +1,768 @@
+//! The same model on the graphics processor, with arithmetic of our own written for it (Metal): no
+//! llama.cpp and no MLX under it. For the two families kinfer-bare knows, weights of 8 bits.
+//!   kgpu <model.gguf> chat <message> [n]      the reply, the likeliest token each time
+//!   kgpu <model.gguf> gen <prompt> [n]
+//! KGPU_TOP=1 shows the five likeliest at every step; KGPU_AHEAD=k has the graphics processor write k tokens
+//! before the processor looks (default 1: it looks after every token).
+use kinfer_core::gguf::{self, Gguf, Tensor};
+use kinfer_core::tok;
+use metal::*;
+use std::io::Write;
+use std::time::Instant;
+
+mod big;
+
+const SRC: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct P {
+    uint w, s, f, rows;
+    uint cols, nb, flags, n;
+    uint pos, base, n_ctx, hd;
+    uint n_head, group, n_embd, tok;
+    float eps, scale, rope_base, pad;
+    uint w2, s2, halves, nkv;
+    uint sgs, rps, nf, p3;
+};
+
+// A row of 8-bit weights (32 to a block, a half-precision scale a block) times a vector of floats, as one
+// of the 32 threads that share the row sees it: thread `ti` takes every 32nd piece of 16 weights, and the
+// 32 sums are added up by whoever called. (A thread of this processor is slow at a long loop and there are
+// very many threads: a row is cut up small.)
+static inline float row_part(const device int *W, const device half *S, const device float4 *x, uint w, uint s, uint nb, uint ti) {
+    float sum = 0.0f;
+    for (uint u = ti; u < nb * 2; u += 32) {
+        uint wb = w + u * 4, xb = u * 4;
+        float4 a = float4(as_type<char4>(W[wb])) * x[xb] + float4(as_type<char4>(W[wb + 1])) * x[xb + 1]
+                 + float4(as_type<char4>(W[wb + 2])) * x[xb + 2] + float4(as_type<char4>(W[wb + 3])) * x[xb + 3];
+        sum += (a.x + a.y + a.z + a.w) * float(S[s + u / 2]);
+    }
+    return sum;
+}
+
+// The same with the vector taken through a layer's norm on the way: each of its numbers times the norm's
+// own weight (the scaling to unit root-mean-square is one number, multiplied in afterwards by the caller).
+static inline float row_part_n(const device int *W, const device half *S, const device float4 *x, const device float4 *nw,
+                               uint w, uint s, uint nb, uint ti) {
+    float sum = 0.0f;
+    for (uint u = ti; u < nb * 2; u += 32) {
+        uint wb = w + u * 4, xb = u * 4;
+        float4 a = float4(as_type<char4>(W[wb])) * (x[xb] * nw[xb]) + float4(as_type<char4>(W[wb + 1])) * (x[xb + 1] * nw[xb + 1])
+                 + float4(as_type<char4>(W[wb + 2])) * (x[xb + 2] * nw[xb + 2]) + float4(as_type<char4>(W[wb + 3])) * (x[xb + 3] * nw[xb + 3]);
+        sum += (a.x + a.y + a.z + a.w) * float(S[s + u / 2]);
+    }
+    return sum;
+}
+
+// one over the root-mean-square of x (n numbers), worked out by the 32 threads together
+static inline float unit_scale(const device float4 *x, uint n, float eps, uint ti) {
+    float ss = 0.0f;
+    for (uint k = ti; k < n / 4; k += 32) ss += dot(x[k], x[k]);
+    return 1.0f / sqrt(simd_sum(ss) / float(n) + eps);
+}
+
+// the token's row of the token matrix, as floats
+kernel void embed(constant P &p [[buffer(0)]], const device char *W [[buffer(1)]], const device half *S [[buffer(2)]],
+                  const device uint *tok [[buffer(3)]], device float *x [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    if (i >= p.cols) return;
+    uint t = tok[p.tok];
+    x[i] = float(W[p.w * 4 + t * p.cols + i]) * float(S[p.s + t * p.nb + i / 32]);
+}
+
+// out[r] = row r . x (+ what is added to it, + what was there); 32 threads to `rps` rows. With flag 4, x is
+// first taken through the norm whose weights are at N.
+kernel void matvec(constant P &p [[buffer(0)]], const device int *W [[buffer(1)]], const device half *S [[buffer(2)]],
+                   const device float *F [[buffer(3)]], const device float4 *x [[buffer(4)]], device float *out [[buffer(5)]],
+                   const device float4 *N [[buffer(6)]],
+                   uint3 tg [[threadgroup_position_in_grid]], ushort ti [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    uint r0 = (tg.x * p.sgs + sg) * p.rps;
+    if (r0 >= p.rows) return;
+    bool normed = (p.flags & 4) != 0;
+    float scale = normed ? unit_scale(x, p.cols, p.eps, ti) : 1.0f;
+    for (uint k = 0; k < p.rps; k++) {
+        uint r = r0 + k;
+        if (r >= p.rows) break;
+        uint w = p.w + r * (p.cols / 4), s = p.s + r * p.nb;
+        float v = normed ? scale * simd_sum(row_part_n(W, S, x, N + p.nf / 4, w, s, p.nb, ti)) : simd_sum(row_part(W, S, x, w, s, p.nb, ti));
+        if (ti == 0) {
+            if (p.flags & 1) v += F[p.f + r];
+            if (p.flags & 2) v += out[r];
+            out[r] = v;
+        }
+    }
+}
+
+// x scaled to unit root-mean-square, times a norm's own weights: for the product with so many rows that
+// working the scaling out in every one of them costs more than an order of its own (one group of 1024
+// threads; the sum of squares gathered through the 32 smaller groups)
+kernel void rmsnorm(constant P &p [[buffer(0)]], const device float *x [[buffer(1)]], const device float *F [[buffer(2)]],
+                    device float *h [[buffer(3)]], uint i [[thread_index_in_threadgroup]], ushort ti [[thread_index_in_simdgroup]],
+                    ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float part[32];
+    float v = i < p.n ? x[i] : 0.0f;
+    float ss = simd_sum(v * v);
+    if (ti == 0) part[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    ss = 0.0f;
+    for (uint k = 0; k < 32; k++) ss += part[k];
+    if (i < p.n) h[i] = v * (1.0f / sqrt(ss / float(p.n) + p.eps)) * F[p.nf + i];
+}
+
+// silu(gate row . h) * (up row . h); 32 threads to a row
+kernel void gateup(constant P &p [[buffer(0)]], const device int *W [[buffer(1)]], const device half *S [[buffer(2)]],
+                   const device float4 *x [[buffer(4)]], device float *out [[buffer(5)]],
+                   uint3 tg [[threadgroup_position_in_grid]], ushort ti [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    uint r = tg.x * p.sgs + sg;
+    if (r >= p.rows) return;
+    float g = simd_sum(row_part(W, S, x, p.w + r * (p.cols / 4), p.s + r * p.nb, p.nb, ti));
+    float u = simd_sum(row_part(W, S, x, p.w2 + r * (p.cols / 4), p.s2 + r * p.nb, p.nb, ti));
+    if (ti == 0) out[r] = g / (1.0f + exp(-g)) * u;
+}
+
+// q and k turned by the position; k and v put with those of the tokens before
+kernel void kvstore(constant P &p [[buffer(0)]], const device float *qkv [[buffer(1)]], device float *qr [[buffer(2)]],
+                    device float *keys [[buffer(3)]], device float *vals [[buffer(4)]], const device float *turn [[buffer(5)]],
+                    uint i [[thread_position_in_grid]]) {
+    uint hd = p.hd, kv = p.nkv * hd;
+    if (i >= p.n_embd + kv) return;
+    uint j = i % hd, hh = hd / 2;
+    uint pair = p.halves ? j % hh : j / 2;
+    bool first = p.halves ? j < hh : (j & 1) == 0;
+    uint step = p.halves ? hh : 1;
+    float a = qkv[i], b = qkv[first ? i + step : i - step];
+    float c = turn[2 * pair], s = turn[2 * pair + 1];
+    float rot = first ? a * c - b * s : b * s + a * c;
+    if (i < p.n_embd) {
+        qr[i] = rot;
+    } else {
+        uint m = i - p.n_embd;
+        uint at = p.base + ((m / hd) * p.n_ctx + p.pos) * hd + j;
+        keys[at] = rot;
+        vals[at] = qkv[i + kv];
+    }
+}
+
+// One head's attention, a group of 1024 threads to a head: how well each earlier token's key answers the
+// head's question, those scores made shares that add up to one, and the values mixed by the shares. A thread
+// has every 1024th token; the largest score and the sum are gathered through the 32 smaller groups a group
+// is made of; for the mixing 1024 / hd threads share each number of the result.
+kernel void attend(constant P &p [[buffer(0)]], const device float4 *qr [[buffer(1)]], const device float4 *keys [[buffer(2)]],
+                   const device float *vals [[buffer(3)]], device float *out [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
+                   uint i [[thread_index_in_threadgroup]], ushort ti [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sh[2048];
+    threadgroup float part[1024];
+    uint h = tg.x, hd = p.hd;
+    uint q4 = h * hd / 4;
+    uint kb = p.base + (h / p.group) * p.n_ctx * hd;
+    float m = -INFINITY;
+    for (uint t = i; t < p.n; t += 1024) {
+        float4 a = float4(0.0f);
+        uint k4 = (kb + t * hd) / 4;
+        for (uint j = 0; j < hd / 4; j++) a += qr[q4 + j] * keys[k4 + j];
+        float v = (a.x + a.y + a.z + a.w) * p.scale;
+        sh[t] = v;
+        m = max(m, v);
+    }
+    m = simd_max(m);
+    if (ti == 0) part[sg] = m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    m = part[0];
+    for (uint k = 1; k < 32; k++) m = max(m, part[k]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sum = 0.0f;
+    for (uint t = i; t < p.n; t += 1024) { float e = exp(sh[t] - m); sh[t] = e; sum += e; }
+    sum = simd_sum(sum);
+    if (ti == 0) part[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sum = 0.0f;
+    for (uint k = 0; k < 32; k++) sum += part[k];
+    float inv = 1.0f / sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint j = i % hd, stripe = i / hd, stripes = 1024 / hd;
+    float acc = 0.0f;
+    for (uint t = stripe; t < p.n; t += stripes) acc += sh[t] * vals[kb + t * hd + j];
+    part[i] = acc * inv;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (i < hd) {
+        float o = 0.0f;
+        for (uint k = 0; k < stripes; k++) o += part[k * hd + i];
+        out[h * hd + i] = o;
+    }
+}
+
+// the likeliest token, written where the next token is read from (one group of 1024 threads: each looks
+// through its share, then the best of two is kept in ten halvings; of equals the earlier)
+kernel void argmax(constant P &p [[buffer(0)]], const device float *logits [[buffer(1)]], device uint *tok [[buffer(2)]],
+                   uint i [[thread_position_in_threadgroup]]) {
+    threadgroup float bv[1024];
+    threadgroup uint bi[1024];
+    float v = -INFINITY;
+    uint at = 0xffffffffu;
+    for (uint k = i; k < p.n; k += 1024) {
+        if (logits[k] > v) { v = logits[k]; at = k; }
+    }
+    bv[i] = v;
+    bi[i] = at;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 512; s > 0; s >>= 1) {
+        if (i < s) {
+            float ov = bv[i + s];
+            uint oi = bi[i + s];
+            if (ov > bv[i] || (ov == bv[i] && oi < bi[i])) { bv[i] = ov; bi[i] = oi; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (i == 0) tok[p.tok] = bi[0];
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct P {
+    w: u32,
+    s: u32,
+    f: u32,
+    rows: u32,
+    cols: u32,
+    nb: u32,
+    flags: u32,
+    n: u32,
+    pos: u32,
+    base: u32,
+    n_ctx: u32,
+    hd: u32,
+    n_head: u32,
+    group: u32,
+    n_embd: u32,
+    tok: u32,
+    eps: f32,
+    scale: f32,
+    rope_base: f32,
+    pad: f32,
+    w2: u32,
+    s2: u32,
+    halves: u32,
+    nkv: u32,
+    /// rows a group of threads takes (32 threads to a row)
+    sgs: u32,
+    /// rows the 32 threads of one small group take, one after another
+    rps: u32,
+    /// where the norm's weights are, when the vector goes through a norm on the way
+    nf: u32,
+    p3: u32,
+}
+
+/// Where a matrix lies in the weights (in words of four bytes) and in the scales, and its size.
+#[derive(Clone, Copy)]
+struct Mat {
+    w: u32,
+    s: u32,
+    rows: u32,
+    cols: u32,
+}
+
+struct Layer {
+    norm1: u32,
+    qkv: Mat,
+    bias: u32,
+    o: Mat,
+    norm2: u32,
+    gate: Mat,
+    up: Mat,
+    down: Mat,
+}
+
+/// The weights put where the graphics processor reads them: the 8-bit numbers of all matrices one after
+/// another, their scales (as the file has them, half precision), and the float vectors. With nowhere to
+/// put them it only counts.
+struct Fill {
+    w: *mut u8,
+    s: *mut u16,
+    f: *mut f32,
+    w_at: usize,
+    s_at: usize,
+    f_at: usize,
+}
+
+impl Fill {
+    fn mat(&mut self, t: &Tensor, rows: usize, cols: usize) -> Mat {
+        assert!(t.ty == gguf::Q8_0 && t.dims.len() == 2 && t.dims[0] == cols && t.dims[1] == rows && cols % 32 == 0, "a matrix is not what this build reads: {}", t.name);
+        let blocks = rows * cols / 32;
+        assert!(t.data.len() == blocks * 34);
+        let m = Mat { w: (self.w_at / 4) as u32, s: self.s_at as u32, rows: rows as u32, cols: cols as u32 };
+        if !self.w.is_null() {
+            for b in 0..blocks {
+                let src = &t.data[b * 34..b * 34 + 34];
+                // SAFETY: the room was counted by a first pass of this same code
+                unsafe {
+                    *self.s.add(self.s_at + b) = u16::from_le_bytes([src[0], src[1]]);
+                    std::ptr::copy_nonoverlapping(src.as_ptr().add(2), self.w.add(self.w_at + b * 32), 32);
+                }
+            }
+        }
+        self.w_at += rows * cols;
+        self.s_at += blocks;
+        m
+    }
+
+    fn vec(&mut self, t: Option<&Tensor>, n: usize) -> u32 {
+        let at = self.f_at;
+        if !self.f.is_null() {
+            for i in 0..n {
+                let v = match t {
+                    Some(t) => {
+                        assert!(t.ty == gguf::F32 && t.data.len() == n * 4, "a vector is not what this build reads: {}", t.name);
+                        f32::from_le_bytes(t.data[i * 4..i * 4 + 4].try_into().unwrap())
+                    }
+                    None => 0.0,
+                };
+                // SAFETY: as above
+                unsafe { *self.f.add(at + i) = v };
+            }
+        }
+        self.f_at += n;
+        at as u32
+    }
+}
+
+struct Cfg {
+    n_layer: usize,
+    n_embd: usize,
+    n_ff: usize,
+    n_head: usize,
+    nkv: usize,
+    hd: usize,
+    n_vocab: usize,
+    eps: f32,
+    rope_base: f32,
+    halves: bool,
+}
+
+struct Plan {
+    embd: Mat,
+    out: Mat,
+    out_norm: u32,
+    layers: Vec<Layer>,
+}
+
+fn plan(g: &Gguf, c: &Cfg, fill: &mut Fill) -> Plan {
+    let t = |name: &str| g.tensor(name).unwrap_or_else(|| panic!("no {name} in the file"));
+    let embd = fill.mat(t("token_embd.weight"), c.n_vocab, c.n_embd);
+    let out = match g.tensor("output.weight") {
+        Some(o) => fill.mat(o, c.n_vocab, c.n_embd),
+        None => embd,
+    };
+    let out_norm = fill.vec(Some(t("output_norm.weight")), c.n_embd);
+    let kv = c.nkv * c.hd;
+    let mut layers = Vec::new();
+    for l in 0..c.n_layer {
+        let n = |what: &str| format!("blk.{l}.{what}");
+        let norm1 = fill.vec(Some(t(&n("attn_norm.weight"))), c.n_embd);
+        // q, k and v one after another: one product for the three
+        let q = fill.mat(t(&n("attn_q.weight")), c.n_embd, c.n_embd);
+        fill.mat(t(&n("attn_k.weight")), kv, c.n_embd);
+        fill.mat(t(&n("attn_v.weight")), kv, c.n_embd);
+        let bias = fill.vec(g.tensor(&n("attn_q.bias")), c.n_embd);
+        fill.vec(g.tensor(&n("attn_k.bias")), kv);
+        fill.vec(g.tensor(&n("attn_v.bias")), kv);
+        let o = fill.mat(t(&n("attn_output.weight")), c.n_embd, c.n_embd);
+        let norm2 = fill.vec(Some(t(&n("ffn_norm.weight"))), c.n_embd);
+        let gate = fill.mat(t(&n("ffn_gate.weight")), c.n_ff, c.n_embd);
+        let up = fill.mat(t(&n("ffn_up.weight")), c.n_ff, c.n_embd);
+        let down = fill.mat(t(&n("ffn_down.weight")), c.n_embd, c.n_ff);
+        layers.push(Layer { norm1, qkv: Mat { rows: (c.n_embd + 2 * kv) as u32, ..q }, bias, o, norm2, gate, up, down });
+    }
+    Plan { embd, out, out_norm, layers }
+}
+
+struct Gpu {
+    c: Cfg,
+    n_ctx: usize,
+    plan: Plan,
+    queue: CommandQueue,
+    k_embed: ComputePipelineState,
+    k_norm: ComputePipelineState,
+    k_matvec: ComputePipelineState,
+    k_gateup: ComputePipelineState,
+    k_kvstore: ComputePipelineState,
+    k_attend: ComputePipelineState,
+    k_argmax: ComputePipelineState,
+    w: Buffer,
+    s: Buffer,
+    f: Buffer,
+    x: Buffer,
+    h: Buffer,
+    qkv: Buffer,
+    qr: Buffer,
+    mixed: Buffer,
+    act: Buffer,
+    keys: Buffer,
+    vals: Buffer,
+    logits: Buffer,
+    tok: Buffer,
+    group: u64,
+    /// rows a group of threads takes in a product
+    rows: u64,
+    /// rows 32 threads take one after another in the last product (it has very many short rows)
+    out_rps: u64,
+}
+
+fn size(n: u64) -> MTLSize {
+    MTLSize { width: n, height: 1, depth: 1 }
+}
+
+impl Gpu {
+    fn go(&self, enc: &ComputeCommandEncoderRef, k: &ComputePipelineState, p: &P, bufs: &[(u64, &Buffer)], threads: u64) {
+        enc.set_compute_pipeline_state(k);
+        enc.set_bytes(0, std::mem::size_of::<P>() as u64, p as *const P as *const _);
+        for (i, b) in bufs {
+            enc.set_buffer(*i, Some(b), 0);
+        }
+        enc.dispatch_threads(size(threads), size(self.group.min(threads)));
+    }
+
+    /// As `go`, for the kinds of order that give 32 threads to `rps` of `n` rows (`self.rows` such small
+    /// groups to a group).
+    fn go32(&self, enc: &ComputeCommandEncoderRef, k: &ComputePipelineState, p: &P, bufs: &[(u64, &Buffer)], n: u64, rps: u64) {
+        let p = P { sgs: self.rows as u32, rps: rps as u32, ..*p };
+        enc.set_compute_pipeline_state(k);
+        enc.set_bytes(0, std::mem::size_of::<P>() as u64, &p as *const P as *const _);
+        for (i, b) in bufs {
+            enc.set_buffer(*i, Some(b), 0);
+        }
+        enc.dispatch_thread_groups(size(n.div_ceil(self.rows * rps)), size(32 * self.rows));
+    }
+
+    fn base(&self, pos: usize) -> P {
+        let c = &self.c;
+        P {
+            n_embd: c.n_embd as u32,
+            hd: c.hd as u32,
+            n_head: c.n_head as u32,
+            group: (c.n_head / c.nkv) as u32,
+            nkv: c.nkv as u32,
+            n_ctx: self.n_ctx as u32,
+            pos: pos as u32,
+            n: (pos + 1) as u32,
+            eps: c.eps,
+            scale: 1.0 / (c.hd as f32).sqrt(),
+            halves: c.halves as u32,
+            ..P::default()
+        }
+    }
+
+    // the six kinds of order a layer is made of, and the three around the layers
+    fn o_embed(&self, enc: &ComputeCommandEncoderRef, b: &P, tok: usize) {
+        let e = &self.plan.embd;
+        let p = P { tok: tok as u32, w: e.w, s: e.s, rows: e.rows, cols: e.cols, nb: e.cols / 32, ..*b };
+        self.go(enc, &self.k_embed, &p, &[(1, &self.w), (2, &self.s), (3, &self.tok), (4, &self.x)], self.c.n_embd as u64);
+    }
+    /// out = (+)= m . from; `norm`: `from` goes through the norm with those weights on the way
+    fn o_mat(&self, enc: &ComputeCommandEncoderRef, b: &P, m: &Mat, flags: u32, bias: u32, norm: Option<u32>, from: &Buffer, out: &Buffer, rps: u64) {
+        let p = P { w: m.w, s: m.s, rows: m.rows, cols: m.cols, nb: m.cols / 32, flags: flags | if norm.is_some() { 4 } else { 0 }, f: bias, nf: norm.unwrap_or(0), ..*b };
+        self.go32(enc, &self.k_matvec, &p, &[(1, &self.w), (2, &self.s), (3, &self.f), (4, from), (5, out), (6, &self.f)], m.rows as u64, rps);
+    }
+    /// h = x through the norm with the weights at `f`
+    fn o_norm(&self, enc: &ComputeCommandEncoderRef, b: &P, f: u32) {
+        enc.set_compute_pipeline_state(&self.k_norm);
+        let p = P { nf: f, n: self.c.n_embd as u32, ..*b };
+        enc.set_bytes(0, std::mem::size_of::<P>() as u64, &p as *const P as *const _);
+        enc.set_buffer(1, Some(&self.x), 0);
+        enc.set_buffer(2, Some(&self.f), 0);
+        enc.set_buffer(3, Some(&self.h), 0);
+        enc.dispatch_thread_groups(size(1), size(1024));
+    }
+    fn o_gateup(&self, enc: &ComputeCommandEncoderRef, b: &P, l: &Layer) {
+        let m = &l.gate;
+        let p = P { w: m.w, s: m.s, rows: m.rows, cols: m.cols, nb: m.cols / 32, w2: l.up.w, s2: l.up.s, ..*b };
+        self.go32(enc, &self.k_gateup, &p, &[(1, &self.w), (2, &self.s), (4, &self.h), (5, &self.act)], m.rows as u64, 1);
+    }
+    fn o_keep(&self, enc: &ComputeCommandEncoderRef, at: &P, turn: &[f32]) {
+        let c = &self.c;
+        enc.set_compute_pipeline_state(&self.k_kvstore);
+        enc.set_bytes(0, std::mem::size_of::<P>() as u64, at as *const P as *const _);
+        enc.set_buffer(1, Some(&self.qkv), 0);
+        enc.set_buffer(2, Some(&self.qr), 0);
+        enc.set_buffer(3, Some(&self.keys), 0);
+        enc.set_buffer(4, Some(&self.vals), 0);
+        enc.set_bytes(5, (c.hd * 4) as u64, turn.as_ptr() as *const _);
+        enc.dispatch_threads(size((c.n_embd + c.nkv * c.hd) as u64), size(self.group));
+    }
+    fn o_attend(&self, enc: &ComputeCommandEncoderRef, at: &P) {
+        enc.set_compute_pipeline_state(&self.k_attend);
+        enc.set_bytes(0, std::mem::size_of::<P>() as u64, at as *const P as *const _);
+        enc.set_buffer(1, Some(&self.qr), 0);
+        enc.set_buffer(2, Some(&self.keys), 0);
+        enc.set_buffer(3, Some(&self.vals), 0);
+        enc.set_buffer(4, Some(&self.mixed), 0);
+        enc.dispatch_thread_groups(size(self.c.n_head as u64), size(1024));
+    }
+    fn o_pick(&self, enc: &ComputeCommandEncoderRef, b: &P, into: usize) {
+        enc.set_compute_pipeline_state(&self.k_argmax);
+        let p = P { n: self.c.n_vocab as u32, tok: into as u32, ..*b };
+        enc.set_bytes(0, std::mem::size_of::<P>() as u64, &p as *const P as *const _);
+        enc.set_buffer(1, Some(&self.logits), 0);
+        enc.set_buffer(2, Some(&self.tok), 0);
+        enc.dispatch_thread_groups(size(1), size(1024));
+    }
+
+    /// The orders for one token: the token at place `tok` of the token buffer taken in at position `pos`;
+    /// with `want`, what may follow it is worked out, and with `pick` the likeliest is written at place
+    /// `tok + 1` (so that the next token's orders can follow without the processor looking).
+    fn token(&self, enc: &ComputeCommandEncoderRef, pos: usize, tok: usize, want: bool, pick: bool) {
+        let c = &self.c;
+        let base = self.base(pos);
+        // the turning of each pair of numbers by the position, as llama.cpp builds it
+        let mut turn = [0.0f32; 512];
+        let theta_scale = c.rope_base.powf(-2.0 / c.hd as f32);
+        let mut theta = pos as f32;
+        for i in 0..c.hd / 2 {
+            turn[2 * i] = theta.cos();
+            turn[2 * i + 1] = theta.sin();
+            theta *= theta_scale;
+        }
+        self.o_embed(enc, &base, tok);
+        for (l, layer) in self.plan.layers.iter().enumerate() {
+            let at = P { base: (l * c.nkv * self.n_ctx * c.hd) as u32, ..base };
+            self.o_mat(enc, &base, &layer.qkv, 1, layer.bias, Some(layer.norm1), &self.x, &self.qkv, 1);
+            self.o_keep(enc, &at, &turn);
+            self.o_attend(enc, &at);
+            self.o_mat(enc, &base, &layer.o, 2, 0, None, &self.mixed, &self.x, 1);
+            self.o_norm(enc, &base, layer.norm2);
+            self.o_gateup(enc, &base, layer);
+            self.o_mat(enc, &base, &layer.down, 2, 0, None, &self.act, &self.x, 1);
+        }
+        if want {
+            self.o_mat(enc, &base, &self.plan.out, 0, 0, Some(self.plan.out_norm), &self.x, &self.logits, self.out_rps);
+            if pick {
+                self.o_pick(enc, &base, tok + 1);
+            }
+        }
+    }
+
+    /// Each kind of order timed by itself: 100 of it in one go, at position `pos` of layer 0.
+    fn prof(&self, pos: usize) {
+        let c = &self.c;
+        let base = self.base(pos);
+        let l = &self.plan.layers[0];
+        let turn = [0.5f32; 512];
+        let per_token = c.n_layer as f64;
+        let mut total = 0.0;
+        let mut time = |name: &str, times: f64, f: &dyn Fn(&ComputeCommandEncoderRef)| {
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let t = Instant::now();
+                self.run(|enc| {
+                    for _ in 0..100 {
+                        f(enc);
+                    }
+                });
+                best = best.min(t.elapsed().as_secs_f64());
+            }
+            let us = best * 1e6 / 100.0;
+            total += us * times;
+            eprintln!("   {:22} {:7.1} microseconds each, x {:3.0} a token = {:6.2} ms", name, us, times, us * times / 1e3);
+        };
+        time("embed", 1.0, &|enc| self.o_embed(enc, &base, 0));
+        time("norm, q k v", per_token, &|enc| self.o_mat(enc, &base, &l.qkv, 1, l.bias, Some(l.norm1), &self.x, &self.qkv, 1));
+        time("turn and keep", per_token, &|enc| self.o_keep(enc, &base, &turn));
+        time("attend", per_token, &|enc| self.o_attend(enc, &base));
+        time("o", per_token, &|enc| self.o_mat(enc, &base, &l.o, 2, 0, None, &self.mixed, &self.x, 1));
+        time("norm", per_token, &|enc| self.o_norm(enc, &base, l.norm2));
+        time("gate and up", per_token, &|enc| self.o_gateup(enc, &base, l));
+        time("down", per_token, &|enc| self.o_mat(enc, &base, &l.down, 2, 0, None, &self.act, &self.x, 1));
+        time("norm, out", 1.0, &|enc| self.o_mat(enc, &base, &self.plan.out, 0, 0, Some(self.plan.out_norm), &self.x, &self.logits, self.out_rps));
+        time("pick", 1.0, &|enc| self.o_pick(enc, &base, 1));
+        eprintln!("   together {:.2} ms a token", total / 1e3);
+    }
+
+    /// Orders written by `f`, sent, and waited for.
+    fn run(&self, f: impl FnOnce(&ComputeCommandEncoderRef)) {
+        objc::rc::autoreleasepool(|| {
+            let cb = self.queue.new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            f(enc);
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            assert!(cb.status() == MTLCommandBufferStatus::Completed, "the graphics processor did not finish its orders");
+        });
+    }
+
+    fn toks(&self) -> &mut [u32] {
+        // SAFETY: the buffer is n_ctx tokens long, and the graphics processor is not at work when this is called
+        unsafe { std::slice::from_raw_parts_mut(self.tok.contents() as *mut u32, self.n_ctx) }
+    }
+
+    fn logits(&self) -> &[f32] {
+        // SAFETY: as above
+        unsafe { std::slice::from_raw_parts(self.logits.contents() as *const f32, self.c.n_vocab) }
+    }
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    if a.len() >= 3 && a[2] == "products" {
+        return big::products(&a[1]);
+    }
+    if a.len() < 4 {
+        eprintln!("usage: kgpu <model.gguf> chat|gen <text> [n]   |   kgpu <model.gguf> products");
+        std::process::exit(2);
+    }
+    let t0 = Instant::now();
+    let file = std::fs::read(&a[1]).expect("read the model");
+    let g = Gguf::parse(&file).expect("gguf");
+    let tk = tok::Tokenizer::load(&g).expect("tokenizer");
+    let arch = match g.str("general.architecture") {
+        Some(a @ ("llama" | "qwen2")) => a,
+        _ => panic!("only the llama and qwen2 families are in this build"),
+    };
+    let u = |k: &str| g.uint(&format!("{arch}.{k}")).map(|v| v as usize);
+    let (n_embd, n_head) = (u("embedding_length").unwrap(), u("attention.head_count").unwrap());
+    let c = Cfg {
+        n_layer: u("block_count").unwrap(),
+        n_embd,
+        n_ff: u("feed_forward_length").unwrap(),
+        n_head,
+        nkv: u("attention.head_count_kv").unwrap_or(n_head),
+        hd: n_embd / n_head,
+        n_vocab: g.tensor("token_embd.weight").unwrap().dims[1],
+        eps: g.float(&format!("{arch}.attention.layer_norm_rms_epsilon")).unwrap_or(1e-5) as f32,
+        rope_base: g.float(&format!("{arch}.rope.freq_base")).unwrap_or(10000.0) as f32,
+        halves: arch == "qwen2",
+    };
+    assert!(c.n_embd <= 1024 && c.n_embd % 32 == 0 && c.n_ff % 32 == 0 && c.hd % 4 == 0 && c.hd <= 512 && 1024 % c.hd == 0 && c.n_head % c.nkv == 0, "sizes this build cannot run");
+    let n: usize = a.get(4).and_then(|v| v.parse().ok()).unwrap_or(64);
+    let ahead: usize = std::env::var("KGPU_AHEAD").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+    let show_top = std::env::var("KGPU_TOP").is_ok();
+    let prompt = if a[2] == "chat" { tok::chatml(None, &[("user", &a[3])]) } else { a[3].clone() };
+    let ids = tk.encode(&prompt);
+    let n_ctx = (ids.len() + n + ahead + 1).next_multiple_of(4);
+    assert!(n_ctx <= 2048, "this build keeps at most 2048 tokens");
+
+    let dev = Device::system_default().expect("no graphics processor");
+    let lib = dev.new_library_with_source(SRC, &CompileOptions::new()).expect("the graphics processor's program");
+    let kernel = |name: &str| dev.new_compute_pipeline_state_with_function(&lib.get_function(name, None).unwrap()).unwrap();
+    // counted first, then put in place
+    let mut count = Fill { w: std::ptr::null_mut(), s: std::ptr::null_mut(), f: std::ptr::null_mut(), w_at: 0, s_at: 0, f_at: 0 };
+    plan(&g, &c, &mut count);
+    let shared = MTLResourceOptions::StorageModeShared;
+    let room = |bytes: usize| dev.new_buffer((bytes.next_multiple_of(16) + 64) as u64, shared);
+    let (w, s, f) = (room(count.w_at), room(count.s_at * 2), room(count.f_at * 4));
+    let mut fill = Fill { w: w.contents() as *mut u8, s: s.contents() as *mut u16, f: f.contents() as *mut f32, w_at: 0, s_at: 0, f_at: 0 };
+    let plan = plan(&g, &c, &mut fill);
+    let kv = c.nkv * c.hd;
+    let floats = |n: usize| room(n * 4);
+    let gpu = Gpu {
+        queue: dev.new_command_queue(),
+        k_embed: kernel("embed"),
+        k_norm: kernel("rmsnorm"),
+        k_matvec: kernel("matvec"),
+        k_gateup: kernel("gateup"),
+        k_kvstore: kernel("kvstore"),
+        k_attend: kernel("attend"),
+        k_argmax: kernel("argmax"),
+        w,
+        s,
+        f,
+        x: floats(c.n_embd),
+        h: floats(c.n_embd),
+        qkv: floats(c.n_embd + 2 * kv),
+        qr: floats(c.n_embd),
+        mixed: floats(c.n_embd),
+        act: floats(c.n_ff),
+        keys: floats(c.n_layer * kv * n_ctx),
+        vals: floats(c.n_layer * kv * n_ctx),
+        logits: floats(c.n_vocab),
+        tok: room(n_ctx * 4),
+        group: std::env::var("KGPU_GROUP").ok().and_then(|v| v.parse().ok()).unwrap_or(64),
+        rows: std::env::var("KGPU_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(2),
+        out_rps: std::env::var("KGPU_OUT_RPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4),
+        plan,
+        n_ctx,
+        c,
+    };
+    eprintln!("[{}; loaded in {:.3} s; {:.0} MiB of weights; prompt {} tokens]", dev.name(), t0.elapsed().as_secs_f64(), (count.w_at + count.s_at * 2) as f64 / 1048576.0, ids.len());
+
+    if a[2] == "prof" {
+        gpu.prof(n.min(n_ctx - 2));
+        return;
+    }
+    // the prompt: every token's orders in one go
+    let t1 = Instant::now();
+    gpu.toks()[..ids.len()].copy_from_slice(&ids);
+    gpu.run(|enc| {
+        for i in 0..ids.len() {
+            gpu.token(enc, i, i, i + 1 == ids.len(), ahead > 1);
+        }
+    });
+    let prompt_s = t1.elapsed().as_secs_f64();
+    let t2 = Instant::now();
+    let (mut bytes, mut made, mut at) = (Vec::new(), 0usize, ids.len());
+    let stop = |id: u32| Some(id) == tk.eos || tk.is_mark(id);
+    let mut say = |id: u32, bytes: &mut Vec<u8>| {
+        tk.bytes(id, bytes);
+        let whole = match std::str::from_utf8(bytes) {
+            Ok(_) => bytes.len(),
+            Err(e) => e.valid_up_to(),
+        };
+        std::io::stdout().write_all(&bytes[..whole]).unwrap();
+        std::io::stdout().flush().unwrap();
+        bytes.drain(..whole);
+    };
+    if ahead == 1 {
+        // the processor looks after every token
+        while made < n {
+            let l = gpu.logits();
+            let mut best = 0;
+            for (i, v) in l.iter().enumerate() {
+                if *v > l[best] {
+                    best = i;
+                }
+            }
+            if show_top {
+                let max = l[best];
+                let sum: f64 = l.iter().map(|v| ((*v - max) as f64).exp()).sum();
+                let mut idx: Vec<usize> = (0..l.len()).collect();
+                idx.sort_by(|x, y| l[*y].partial_cmp(&l[*x]).unwrap());
+                let top: Vec<String> = idx[..5].iter().map(|&i| format!("{:?} {:.4}", tk.tokens[i], ((l[i] - max) as f64).exp() / sum)).collect();
+                eprintln!("  top: {}", top.join(" | "));
+            }
+            if stop(best as u32) {
+                break;
+            }
+            made += 1;
+            say(best as u32, &mut bytes);
+            gpu.toks()[at] = best as u32;
+            gpu.run(|enc| gpu.token(enc, at, at, true, false));
+            at += 1;
+        }
+    } else {
+        // the graphics processor picks the likeliest itself and goes on: `ahead` tokens to a go. The
+        // prompt's go has already put the first of them at place `at`.
+        'all: while made < n {
+            let id = gpu.toks()[at];
+            if stop(id) {
+                break;
+            }
+            let k = ahead.min(n - made);
+            gpu.run(|enc| {
+                for i in 0..k {
+                    gpu.token(enc, at + i, at + i, true, true);
+                }
+            });
+            for i in 0..k {
+                let id = gpu.toks()[at + i];
+                if stop(id) {
+                    break 'all;
+                }
+                made += 1;
+                say(id, &mut bytes);
+            }
+            at += k;
+        }
+    }
+    println!();
+    eprintln!("[prompt {:.1} tok/s; {} tokens made, {:.1} tok/s]", ids.len() as f64 / prompt_s, made, made as f64 / t2.elapsed().as_secs_f64());
+}

@@ -4,10 +4,13 @@
 //!   kcore <model.gguf> chat <message> [n]     the same with the prompt put as a conversation
 //!   kcore <model.gguf> bench x                pieces of the work timed
 //!   kcore <model.gguf> exp x                  the fast e-to-the-x against the exact one
-//! Built with `--features prof`, gen and chat also say where a token's time went.
+//! KCORE_THREADS=n gives the work out to n threads. Built with `--features prof`, gen and chat also say where a token's time went.
 use kinfer_core::{gguf::Gguf, model, tok};
 use std::io::Write;
 use std::time::Instant;
+
+mod pool;
+static POOL: pool::Pool = pool::Pool;
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
@@ -43,7 +46,12 @@ fn main() {
         return;
     }
     let t_load = Instant::now();
-    let m = model::Model::load(&g).expect("model");
+    let mut m = model::Model::load(&g).expect("model");
+    // KCORE_THREADS=n: the work given out to n threads, as the kernel gives it out to its processors
+    if let Some(n) = std::env::var("KCORE_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 1) {
+        pool::start(n - 1);
+        m.par = &POOL;
+    }
     let load_s = t_load.elapsed().as_secs_f64();
     if a[2] == "bench" {
         let mut s = m.session(8);

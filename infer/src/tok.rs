@@ -1,6 +1,7 @@
 //! The tokenizer: byte-level BPE as GPT-2 has it (GGUF's "gpt2"), with the splitting of text that the
 //! model's family asks for before the merging. Text to token numbers, and back.
 use crate::gguf::Gguf;
+use crate::uni::{letter, number};
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -11,6 +12,9 @@ enum Pre {
     Smollm,
     /// GPT-2's words
     Gpt2,
+    /// Qwen's words: letters with the one character before them, every digit by itself, marks with
+    /// the line ends after them, line ends with the blanks before them
+    Qwen2,
 }
 
 pub struct Tokenizer<'a> {
@@ -31,11 +35,8 @@ pub struct Tokenizer<'a> {
 const CONTROL: i32 = 3;
 const USER_DEFINED: i32 = 4;
 
-fn letter(c: char) -> bool {
-    c.is_alphabetic() && !c.is_numeric()
-}
 fn other(c: char) -> bool {
-    !c.is_whitespace() && !letter(c) && !c.is_numeric()
+    !c.is_whitespace() && !letter(c) && !number(c)
 }
 
 /// How many characters GPT-2's word pattern takes at `i` (0: none):
@@ -51,7 +52,7 @@ fn word_at(c: &[char], i: usize, tail: bool) -> usize {
         }
     }
     let lead = if c[i] == ' ' { 1 } else { 0 };
-    for class in [letter as fn(char) -> bool, char::is_numeric, other] {
+    for class in [letter as fn(char) -> bool, number, other] {
         // with the space before it, then (the pattern's second try) without
         for skip in [lead, 0] {
             let mut j = i + skip;
@@ -80,6 +81,64 @@ fn word_at(c: &[char], i: usize, tail: bool) -> usize {
         }
     }
     0
+}
+
+/// How many characters Qwen's word pattern takes at `i` (always at least one):
+/// '[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD] | [^\r\n\p{L}\p{N}]?\p{L}+ | \p{N}
+/// |  ?[^\s\p{L}\p{N}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+fn qwen_at(c: &[char], i: usize) -> usize {
+    let n = c.len();
+    let line_end = |ch: char| ch == '\r' || ch == '\n';
+    if c[i] == '\'' {
+        for suffix in ["s", "t", "re", "ve", "m", "ll", "d"] {
+            let k = suffix.len();
+            if i + 1 + k <= n && c[i + 1..i + 1 + k].iter().zip(suffix.chars()).all(|(a, b)| a.to_ascii_lowercase() == b) {
+                return 1 + k;
+            }
+        }
+    }
+    // letters, with one character before them that is neither a line end, a letter nor a number
+    let lead = if !line_end(c[i]) && !letter(c[i]) && !number(c[i]) && i + 1 < n && letter(c[i + 1]) { 1 } else { 0 };
+    let mut j = i + lead;
+    while j < n && letter(c[j]) {
+        j += 1;
+    }
+    if j > i + lead {
+        return j - i;
+    }
+    if number(c[i]) {
+        return 1;
+    }
+    // marks (with a space before them), and the line ends after them
+    let lead = if c[i] == ' ' && i + 1 < n && other(c[i + 1]) { 1 } else { 0 };
+    let mut j = i + lead;
+    while j < n && other(c[j]) {
+        j += 1;
+    }
+    if j > i + lead {
+        while j < n && line_end(c[j]) {
+            j += 1;
+        }
+        return j - i;
+    }
+    // blanks: up to the last line end among them; else all but the last of them when more text
+    // follows (the last goes with what follows); else all
+    let mut j = i;
+    let mut last_end = None;
+    while j < n && c[j].is_whitespace() {
+        if line_end(c[j]) {
+            last_end = Some(j);
+        }
+        j += 1;
+    }
+    if let Some(e) = last_end {
+        return e + 1 - i;
+    }
+    let run = j - i;
+    if j < n && run >= 2 {
+        return run - 1;
+    }
+    run.max(1)
 }
 
 /// GPT-2's words over c[from..to]; what the pattern passes over between two words is a piece too.
@@ -111,6 +170,7 @@ impl<'a> Tokenizer<'a> {
         }
         let pre = match g.str("tokenizer.ggml.pre") {
             Some("smollm") => Pre::Smollm,
+            Some("qwen2") => Pre::Qwen2,
             Some("gpt-2") | Some("default") | None => Pre::Gpt2,
             _ => return Err("tokenizer: this family's way of splitting text is not in this build"),
         };
@@ -205,10 +265,18 @@ impl<'a> Tokenizer<'a> {
         let mut pieces = Vec::new();
         match self.pre {
             Pre::Gpt2 => words(&c, 0, c.len(), true, &mut pieces),
+            Pre::Qwen2 => {
+                let mut i = 0;
+                while i < c.len() {
+                    let m = qwen_at(&c, i);
+                    pieces.push((i, i + m));
+                    i += m;
+                }
+            }
             Pre::Smollm => {
                 let mut from = 0;
                 for i in 0..c.len() {
-                    if c[i].is_numeric() {
+                    if number(c[i]) {
                         if i > from {
                             words(&c, from, i, false, &mut pieces);
                         }
