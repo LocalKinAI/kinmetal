@@ -11,6 +11,10 @@ use std::io::Write;
 use std::time::Instant;
 
 mod big;
+mod ornith;
+mod ornith_batch;
+mod ornith_gpu;
+mod serve;
 
 const SRC: &str = r#"
 #include <metal_stdlib>
@@ -601,10 +605,317 @@ impl Gpu {
     }
 }
 
+/// A file's bytes without reading them in: the system brings a part in when it is looked at (a large model
+/// is then not held twice while its weights are put on the graphics processor).
+pub(crate) fn map(path: &str) -> &'static [u8] {
+    use std::os::fd::AsRawFd;
+    extern "C" {
+        fn mmap(addr: *mut std::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut std::ffi::c_void;
+    }
+    let f = std::fs::File::open(path).expect("open the model");
+    let len = f.metadata().expect("the model's size").len() as usize;
+    // SAFETY: a private, read-only view of a file that is open; it is never unmapped (the program ends first)
+    let p = unsafe { mmap(std::ptr::null_mut(), len, 1, 2, f.as_raw_fd(), 0) };
+    assert!(p as isize != -1, "the model could not be mapped");
+    // SAFETY: the view is `len` bytes and lasts as long as the program
+    unsafe { std::slice::from_raw_parts(p as *const u8, len) }
+}
+
+fn top(tk: &tok::Tokenizer, l: &[f32], n: usize) -> String {
+    let max = l.iter().cloned().fold(f32::MIN, f32::max);
+    let sum: f64 = l.iter().map(|v| ((*v - max) as f64).exp()).sum();
+    let mut idx: Vec<usize> = (0..l.len()).collect();
+    idx.sort_by(|x, y| l[*y].partial_cmp(&l[*x]).unwrap());
+    idx[..n].iter().map(|&i| format!("{:?} {:.4}", tk.tokens[i], ((l[i] - max) as f64).exp() / sum)).collect::<Vec<_>>().join(" | ")
+}
+
+/// Ornith on the graphics processor against the processor's working-out: the prompt through both, and for its
+/// last token the vector after every layer, the experts picked, and what may follow.
+fn ornith_check(path: &str, message: &str) {
+    let file = map(path);
+    let g = Gguf::parse(file).expect("gguf");
+    let tk = tok::Tokenizer::load(&g).expect("tokenizer");
+    let mut ids = tk.encode(&ornith::prompt(message));
+    if let Some(n) = std::env::var("KGPU_FIRST").ok().and_then(|v| v.parse::<usize>().ok()) {
+        ids.truncate(n.max(1));
+    }
+    let t = Instant::now();
+    let gpu = ornith_gpu::Ornith::load(&g, 256);
+    eprintln!("[{:.1} GiB of weights on the graphics processor after {:.1} s; prompt {} tokens]", gpu.bytes as f64 / 1073741824.0, t.elapsed().as_secs_f64(), ids.len());
+    let mut r = ornith::Ref::new(&g);
+    let last = ids.len() - 1;
+    gpu.toks()[..ids.len()].copy_from_slice(&ids);
+    if std::env::var("KGPU_BATCH").map_or(false, |v| v != "0") {
+        let mut at = 0;
+        while at < last {
+            let n = (last - at).min(ornith_batch::BATCH);
+            gpu.batch(at, at, n, false);
+            at += n;
+        }
+    } else {
+        gpu.run(|enc| {
+            for i in 0..last {
+                gpu.token(enc, i, i, false, false);
+            }
+        });
+    }
+    for id in &ids[..last] {
+        r.eval(*id, false);
+    }
+    r.tracing = true;
+    r.deep = std::env::var("KGPU_DEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let want = r.eval(ids[last], true);
+    let differ = |a: &[f32], b: &[f32]| -> f64 {
+        let size = b.iter().fold(0.0f64, |m, v| m.max(v.abs() as f64));
+        a.iter().zip(b).fold(0.0f64, |m, (x, y)| m.max((*x as f64 - *y as f64).abs())) / size.max(1e-9)
+    };
+    gpu.run(|enc| gpu.embed(enc, last, last));
+    println!("after the token's own row: differs by {:.1e} of the largest number", differ(gpu.x(), &r.trace[0]));
+    let mut worst = 0.0f64;
+    for il in 0..gpu.c.n_layer {
+        gpu.run(|enc| gpu.layer(enc, il, last));
+        if il == r.deep {
+            for (what, want) in &r.steps {
+                println!("      {:26} differs by {:.1e}", what, differ(gpu.peek(what, want.len()), want));
+            }
+        }
+        let d = differ(gpu.x(), &r.trace[il + 1]);
+        worst = worst.max(d);
+        let (mut a, mut b) = (gpu.picked(), r.picked[il].clone());
+        a.sort_by_key(|e| e.0);
+        b.sort_by_key(|e| e.0);
+        let same = a.iter().map(|e| e.0).eq(b.iter().map(|e| e.0));
+        let wd = a.iter().zip(&b).fold(0.0f32, |m, (x, y)| m.max((x.1 - y.1).abs()));
+        println!("layer {:2} ({}): differs by {:.1e}; experts {}", il, if gpu.c.keeps_state(il) { "state    " } else { "attention" }, d, if same { format!("the same, shares within {:.1e}", wd) } else { format!("DIFFERENT {:?} for {:?}", a, b) });
+    }
+    gpu.run(|enc| gpu.head(enc, last, None));
+    println!("worst layer: {:.1e}", worst);
+    println!("processor:          {}", top(&tk, &want, 5));
+    println!("graphics processor: {}", top(&tk, gpu.logits(), 5));
+}
+
+/// Each kind of ornith's orders timed by itself: 100 of it in one go, at position `pos`.
+fn ornith_prof(path: &str, pos: usize) {
+    let g = Gguf::parse(map(path)).expect("gguf");
+    let gpu = ornith_gpu::Ornith::load(&g, (pos + 8).next_multiple_of(4));
+    let time = |f: &dyn Fn(&ComputeCommandEncoderRef)| -> f64 {
+        (0..5).map(|_| {
+            let t = Instant::now();
+            gpu.run(|enc| (0..100).for_each(|_| f(enc)));
+            t.elapsed().as_secs_f64() * 1e4
+        }).fold(f64::MAX, f64::min)
+    };
+    let (states, attns) = ((0..gpu.c.n_layer).filter(|l| gpu.c.keeps_state(*l)).count() as f64, (0..gpu.c.n_layer).filter(|l| !gpu.c.keeps_state(*l)).count() as f64);
+    let mut total = 0.0;
+    for (kind, il, times) in [("a state layer", 0usize, states), ("an attention layer", 3, attns)] {
+        eprintln!("   {kind} (x {times} a token):");
+        for (k, name) in ornith_gpu::Ornith::ORDERS.iter().enumerate() {
+            if (kind.contains("attention") && k == 6) || (il == 3 && k >= 8) {
+                continue;
+            }
+            let part = name.split(" | ").nth(if il == 3 && name.contains(" | ") { 1 } else { 0 }).unwrap();
+            if part == "-" {
+                continue;
+            }
+            let us = time(&|enc| gpu.layer_only(enc, il, pos, Some(k)));
+            let n = if k >= 8 { states + attns } else { times };
+            total += us * n;
+            eprintln!("      {:26} {:7.1} microseconds, x {:2.0} = {:5.2} ms", part, us, n, us * n / 1e3);
+        }
+    }
+    let us = time(&|enc| gpu.head(enc, pos, None));
+    total += us;
+    eprintln!("   the last norm and product      {:7.1} microseconds", us);
+    eprintln!("   together {:.2} ms a token", total / 1e3);
+}
+
+/// Ornith on the graphics processor: the reply to one message, the likeliest token each time.
+fn ornith_write(path: &str, message: &str, n: usize) {
+    let file = map(path);
+    let g = Gguf::parse(file).expect("gguf");
+    let tk = tok::Tokenizer::load(&g).expect("tokenizer");
+    let ids = tk.encode(&ornith::prompt(message));
+    let ahead: usize = std::env::var("KGPU_AHEAD").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+    let t = Instant::now();
+    let gpu = ornith_gpu::Ornith::load(&g, (ids.len() + n + ahead + 1).next_multiple_of(4));
+    eprintln!("[{:.1} GiB of weights on the graphics processor after {:.1} s; prompt {} tokens]", gpu.bytes as f64 / 1073741824.0, t.elapsed().as_secs_f64(), ids.len());
+    let t1 = Instant::now();
+    gpu.toks()[..ids.len()].copy_from_slice(&ids);
+    let last = ids.len() - 1;
+    if std::env::var("KGPU_BATCH").map_or(true, |v| v != "0") {
+        // the question read in batches, its last token by itself (what follows it is wanted)
+        let mut at = 0;
+        while at < last {
+            let n = (last - at).min(ornith_batch::BATCH);
+            gpu.batch(at, at, n, false);
+            at += n;
+        }
+        gpu.run(|enc| gpu.token(enc, last, last, true, true));
+    } else {
+        gpu.run(|enc| {
+            for i in 0..ids.len() {
+                gpu.token(enc, i, i, i + 1 == ids.len(), true);
+            }
+        });
+    }
+    let prompt_s = t1.elapsed().as_secs_f64();
+    let t2 = Instant::now();
+    let (mut bytes, mut made, mut at) = (Vec::new(), 0usize, ids.len());
+    let stop = |id: u32| Some(id) == tk.eos || tk.is_mark(id);
+    'all: while made < n {
+        if stop(gpu.toks()[at]) {
+            break;
+        }
+        let k = ahead.min(n - made);
+        gpu.run(|enc| {
+            for i in 0..k {
+                gpu.token(enc, at + i, at + i, true, true);
+            }
+        });
+        for i in 0..k {
+            let id = gpu.toks()[at + i];
+            if stop(id) {
+                break 'all;
+            }
+            made += 1;
+            tk.bytes(id, &mut bytes);
+            let whole = match std::str::from_utf8(&bytes) {
+                Ok(_) => bytes.len(),
+                Err(e) => e.valid_up_to(),
+            };
+            std::io::stdout().write_all(&bytes[..whole]).unwrap();
+            std::io::stdout().flush().unwrap();
+            bytes.drain(..whole);
+        }
+        at += k;
+    }
+    println!();
+    eprintln!("[prompt {:.1} tok/s; {} tokens made, {:.1} tok/s = {:.2} ms a token]", ids.len() as f64 / prompt_s, made, made as f64 / t2.elapsed().as_secs_f64(), t2.elapsed().as_secs_f64() * 1e3 / made.max(1) as f64);
+}
+
+/// How often ornith's own guessing head has the next token right (worked out on the processor, slowly).
+fn accept(path: &str, message: &str, n: usize) {
+    let g = Gguf::parse(map(path)).expect("gguf");
+    let tk = tok::Tokenizer::load(&g).expect("tokenizer");
+    let ids = tk.encode(&ornith::prompt(message));
+    let mut r = ornith::Ref::new(&g);
+    let best = |l: &[f32]| (0..l.len()).fold(0, |b, i| if l[i] > l[b] { i } else { b }) as u32;
+    let mut logits = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        r.head(*id, false);
+        logits = r.eval(*id, i + 1 == ids.len());
+    }
+    let (mut right, mut made, mut bytes, mut run, mut runs) = (0, 0, Vec::new(), 0usize, Vec::new());
+    let mut tok = best(&logits);
+    while made < n && Some(tok) != tk.eos && !tk.is_mark(tok) {
+        made += 1;
+        tk.bytes(tok, &mut bytes);
+        // the head reads the token before the model does, and says what it expects after it
+        let guess = best(&r.head(tok, true));
+        let next = best(&r.eval(tok, true));
+        if guess == next {
+            right += 1;
+            run += 1;
+        } else {
+            runs.push(run);
+            run = 0;
+        }
+        tok = next;
+    }
+    println!("{}", String::from_utf8_lossy(&bytes));
+    println!("[{} tokens written; the head had the next one right {} times: {:.0}%]", made, right, right as f64 * 100.0 / made.max(1) as f64);
+}
+
+/// Ornith worked out on the processor (slow): the reply to one message, the likeliest token each time.
+fn reference(path: &str, message: &str, n: usize) {
+    let file = map(path);
+    let g = Gguf::parse(file).expect("gguf");
+    let tk = tok::Tokenizer::load(&g).expect("tokenizer");
+    let ids = tk.encode(&ornith::prompt(message));
+    eprintln!("[prompt {} tokens: {:?}]", ids.len(), ids);
+    let mut r = ornith::Ref::new(&g);
+    let t = Instant::now();
+    let mut logits = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        logits = r.eval(*id, i + 1 == ids.len());
+    }
+    eprintln!("[prompt read in {:.1} s]", t.elapsed().as_secs_f64());
+    let (mut bytes, mut out) = (Vec::new(), Vec::new());
+    for _ in 0..n {
+        let mut best = 0;
+        for (i, v) in logits.iter().enumerate() {
+            if *v > logits[best] {
+                best = i;
+            }
+        }
+        if std::env::var("KGPU_TOP").is_ok() {
+            let max = logits[best];
+            let sum: f64 = logits.iter().map(|v| ((*v - max) as f64).exp()).sum();
+            let mut idx: Vec<usize> = (0..logits.len()).collect();
+            idx.sort_by(|x, y| logits[*y].partial_cmp(&logits[*x]).unwrap());
+            let top: Vec<String> = idx[..3].iter().map(|&i| format!("{:?} {:.4}", tk.tokens[i], ((logits[i] - max) as f64).exp() / sum)).collect();
+            eprintln!("  top: {}", top.join(" | "));
+        }
+        if Some(best as u32) == tk.eos || tk.is_mark(best as u32) {
+            break;
+        }
+        out.push(best as u32);
+        tk.bytes(best as u32, &mut bytes);
+        logits = r.eval(best as u32, true);
+    }
+    println!("{}", String::from_utf8_lossy(&bytes));
+    eprintln!("[{} tokens: {:?}; {:.1} s in all]", out.len(), out, t.elapsed().as_secs_f64());
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() >= 3 && a[2] == "products" {
         return big::products(&a[1]);
+    }
+    if a.len() >= 3 && a[2] == "oprof" {
+        return ornith_prof(&a[1], a.get(3).and_then(|v| v.parse().ok()).unwrap_or(120));
+    }
+    if a.len() >= 3 && a[2] == "serve" {
+        return serve::serve(&a[1], a.get(3).and_then(|v| v.parse().ok()).unwrap_or(11598));
+    }
+    if a.len() >= 4 && a[2] == "oprofb" {
+        // a question read in batches, every order sent by itself and timed
+        let g = Gguf::parse(map(&a[1])).expect("gguf");
+        let tk = tok::Tokenizer::load(&g).expect("tokenizer");
+        let ids = tk.encode(&ornith::prompt(&a[3]));
+        let gpu = ornith_gpu::Ornith::load(&g, (ids.len() + 8).next_multiple_of(4));
+        gpu.toks()[..ids.len()].copy_from_slice(&ids);
+        let mut sum: std::collections::BTreeMap<&str, (f64, usize)> = Default::default();
+        let (mut at, last) = (0, ids.len() - 1);
+        while at < last {
+            let n = (last - at).min(ornith_batch::BATCH);
+            for (name, s) in gpu.batch(at, at, n, true) {
+                let e = sum.entry(name).or_default();
+                e.0 += s;
+                e.1 += 1;
+            }
+            at += n;
+        }
+        let mut rows: Vec<_> = sum.into_iter().collect();
+        rows.sort_by(|x, y| y.1 .0.partial_cmp(&x.1 .0).unwrap());
+        let quickest = rows.iter().map(|r| r.1 .0 / r.1 .1 as f64).fold(f64::MAX, f64::min);
+        eprintln!("{} tokens read; each order sent by itself (sending one costs about {:.2} ms, taken off below)", last, quickest * 1e3);
+        for (name, (s, n)) in rows {
+            eprintln!("   {:20} {:4} orders  {:7.1} ms", name, n, (s - quickest * n as f64).max(0.0) * 1e3);
+        }
+        return;
+    }
+    if a.len() >= 4 && a[2] == "ocheck" {
+        return ornith_check(&a[1], &a[3]);
+    }
+    if a.len() >= 4 && a[2] == "ornith" {
+        return ornith_write(&a[1], &a[3], a.get(4).and_then(|v| v.parse().ok()).unwrap_or(64));
+    }
+    if a.len() >= 4 && a[2] == "accept" {
+        return accept(&a[1], &a[3], a.get(4).and_then(|v| v.parse().ok()).unwrap_or(60));
+    }
+    if a.len() >= 4 && a[2] == "ref" {
+        return reference(&a[1], &a[3], a.get(4).and_then(|v| v.parse().ok()).unwrap_or(24));
     }
     if a.len() < 4 {
         eprintln!("usage: kgpu <model.gguf> chat|gen <text> [n]   |   kgpu <model.gguf> products");

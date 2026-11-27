@@ -88,7 +88,8 @@ pub fn ask(path: &str, body: &[u8], system: &str) -> Result<Ask, String> {
         return Err("nothing was said".to_string());
     }
     let mut prompt = String::new();
-    if turns[0].0 != "system" {
+    // (an empty `system`: the model's template puts nothing of its own there)
+    if turns[0].0 != "system" && !system.is_empty() {
         prompt.push_str(&format!("<|im_start|>system\n{}<|im_end|>\n", system));
     }
     for (role, t) in &turns {

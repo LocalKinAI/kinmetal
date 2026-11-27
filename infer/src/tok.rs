@@ -1,7 +1,7 @@
 //! The tokenizer: byte-level BPE as GPT-2 has it (GGUF's "gpt2"), with the splitting of text that the
 //! model's family asks for before the merging. Text to token numbers, and back.
 use crate::gguf::Gguf;
-use crate::uni::{letter, number};
+use crate::uni::{letter, mark, number};
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -15,6 +15,8 @@ enum Pre {
     /// Qwen's words: letters with the one character before them, every digit by itself, marks with
     /// the line ends after them, line ends with the blanks before them
     Qwen2,
+    /// the same with the marks that go with letters (accents written apart, vowel signs) counted as letters
+    Qwen35,
 }
 
 pub struct Tokenizer<'a> {
@@ -86,8 +88,10 @@ fn word_at(c: &[char], i: usize, tail: bool) -> usize {
 /// How many characters Qwen's word pattern takes at `i` (always at least one):
 /// '[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD] | [^\r\n\p{L}\p{N}]?\p{L}+ | \p{N}
 /// |  ?[^\s\p{L}\p{N}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
-fn qwen_at(c: &[char], i: usize) -> usize {
+fn qwen_at(c: &[char], i: usize, marks: bool) -> usize {
     let n = c.len();
+    let lettered = |ch: char| letter(ch) || (marks && mark(ch));
+    let other = |ch: char| other(ch) && !(marks && mark(ch));
     let line_end = |ch: char| ch == '\r' || ch == '\n';
     if c[i] == '\'' {
         for suffix in ["s", "t", "re", "ve", "m", "ll", "d"] {
@@ -98,9 +102,9 @@ fn qwen_at(c: &[char], i: usize) -> usize {
         }
     }
     // letters, with one character before them that is neither a line end, a letter nor a number
-    let lead = if !line_end(c[i]) && !letter(c[i]) && !number(c[i]) && i + 1 < n && letter(c[i + 1]) { 1 } else { 0 };
+    let lead = if !line_end(c[i]) && !letter(c[i]) && !number(c[i]) && i + 1 < n && lettered(c[i + 1]) { 1 } else { 0 };
     let mut j = i + lead;
-    while j < n && letter(c[j]) {
+    while j < n && lettered(c[j]) {
         j += 1;
     }
     if j > i + lead {
@@ -171,6 +175,7 @@ impl<'a> Tokenizer<'a> {
         let pre = match g.str("tokenizer.ggml.pre") {
             Some("smollm") => Pre::Smollm,
             Some("qwen2") => Pre::Qwen2,
+            Some("qwen35") => Pre::Qwen35,
             Some("gpt-2") | Some("default") | None => Pre::Gpt2,
             _ => return Err("tokenizer: this family's way of splitting text is not in this build"),
         };
@@ -265,10 +270,10 @@ impl<'a> Tokenizer<'a> {
         let mut pieces = Vec::new();
         match self.pre {
             Pre::Gpt2 => words(&c, 0, c.len(), true, &mut pieces),
-            Pre::Qwen2 => {
+            Pre::Qwen2 | Pre::Qwen35 => {
                 let mut i = 0;
                 while i < c.len() {
-                    let m = qwen_at(&c, i);
+                    let m = qwen_at(&c, i, self.pre == Pre::Qwen35);
                     pieces.push((i, i + m));
                     i += m;
                 }
