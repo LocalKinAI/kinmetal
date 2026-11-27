@@ -15,6 +15,7 @@ mod ornith;
 mod ornith_batch;
 mod ornith_gpu;
 mod serve;
+mod tools;
 
 const SRC: &str = r#"
 #include <metal_stdlib>
@@ -640,22 +641,22 @@ fn ornith_check(path: &str, message: &str) {
         ids.truncate(n.max(1));
     }
     let t = Instant::now();
-    let gpu = ornith_gpu::Ornith::load(&g, 256);
+    let gpu = ornith_gpu::Ornith::load(&g, 256, 1);
     eprintln!("[{:.1} GiB of weights on the graphics processor after {:.1} s; prompt {} tokens]", gpu.bytes as f64 / 1073741824.0, t.elapsed().as_secs_f64(), ids.len());
     let mut r = ornith::Ref::new(&g);
     let last = ids.len() - 1;
-    gpu.toks()[..ids.len()].copy_from_slice(&ids);
+    gpu.toks(0)[..ids.len()].copy_from_slice(&ids);
     if std::env::var("KGPU_BATCH").map_or(false, |v| v != "0") {
         let mut at = 0;
         while at < last {
-            let n = (last - at).min(ornith_batch::BATCH);
-            gpu.batch(at, at, n, false);
+            let n = (last - at).min(ornith_batch::batch_max());
+            gpu.batch(0, at, at, n, false);
             at += n;
         }
     } else {
         gpu.run(|enc| {
             for i in 0..last {
-                gpu.token(enc, i, i, false, false);
+                gpu.token(enc, 0, i, i, false, false);
             }
         });
     }
@@ -669,11 +670,11 @@ fn ornith_check(path: &str, message: &str) {
         let size = b.iter().fold(0.0f64, |m, v| m.max(v.abs() as f64));
         a.iter().zip(b).fold(0.0f64, |m, (x, y)| m.max((*x as f64 - *y as f64).abs())) / size.max(1e-9)
     };
-    gpu.run(|enc| gpu.embed(enc, last, last));
+    gpu.run(|enc| gpu.embed(enc, 0, last, last));
     println!("after the token's own row: differs by {:.1e} of the largest number", differ(gpu.x(), &r.trace[0]));
     let mut worst = 0.0f64;
     for il in 0..gpu.c.n_layer {
-        gpu.run(|enc| gpu.layer(enc, il, last));
+        gpu.run(|enc| gpu.layer(enc, 0, il, last));
         if il == r.deep {
             for (what, want) in &r.steps {
                 println!("      {:26} differs by {:.1e}", what, differ(gpu.peek(what, want.len()), want));
@@ -697,7 +698,7 @@ fn ornith_check(path: &str, message: &str) {
 /// Each kind of ornith's orders timed by itself: 100 of it in one go, at position `pos`.
 fn ornith_prof(path: &str, pos: usize) {
     let g = Gguf::parse(map(path)).expect("gguf");
-    let gpu = ornith_gpu::Ornith::load(&g, (pos + 8).next_multiple_of(4));
+    let gpu = ornith_gpu::Ornith::load(&g, (pos + 8).next_multiple_of(4), 1);
     let time = |f: &dyn Fn(&ComputeCommandEncoderRef)| -> f64 {
         (0..5).map(|_| {
             let t = Instant::now();
@@ -717,7 +718,7 @@ fn ornith_prof(path: &str, pos: usize) {
             if part == "-" {
                 continue;
             }
-            let us = time(&|enc| gpu.layer_only(enc, il, pos, Some(k)));
+            let us = time(&|enc| gpu.layer_only(enc, 0, il, pos, Some(k)));
             let n = if k >= 8 { states + attns } else { times };
             total += us * n;
             eprintln!("      {:26} {:7.1} microseconds, x {:2.0} = {:5.2} ms", part, us, n, us * n / 1e3);
@@ -737,24 +738,24 @@ fn ornith_write(path: &str, message: &str, n: usize) {
     let ids = tk.encode(&ornith::prompt(message));
     let ahead: usize = std::env::var("KGPU_AHEAD").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
     let t = Instant::now();
-    let gpu = ornith_gpu::Ornith::load(&g, (ids.len() + n + ahead + 1).next_multiple_of(4));
+    let gpu = ornith_gpu::Ornith::load(&g, (ids.len() + n + ahead + 1).next_multiple_of(4), 1);
     eprintln!("[{:.1} GiB of weights on the graphics processor after {:.1} s; prompt {} tokens]", gpu.bytes as f64 / 1073741824.0, t.elapsed().as_secs_f64(), ids.len());
     let t1 = Instant::now();
-    gpu.toks()[..ids.len()].copy_from_slice(&ids);
+    gpu.toks(0)[..ids.len()].copy_from_slice(&ids);
     let last = ids.len() - 1;
     if std::env::var("KGPU_BATCH").map_or(true, |v| v != "0") {
         // the question read in batches, its last token by itself (what follows it is wanted)
         let mut at = 0;
         while at < last {
-            let n = (last - at).min(ornith_batch::BATCH);
-            gpu.batch(at, at, n, false);
+            let n = (last - at).min(ornith_batch::batch_max());
+            gpu.batch(0, at, at, n, false);
             at += n;
         }
-        gpu.run(|enc| gpu.token(enc, last, last, true, true));
+        gpu.run(|enc| gpu.token(enc, 0, last, last, true, true));
     } else {
         gpu.run(|enc| {
             for i in 0..ids.len() {
-                gpu.token(enc, i, i, i + 1 == ids.len(), true);
+                gpu.token(enc, 0, i, i, i + 1 == ids.len(), true);
             }
         });
     }
@@ -763,17 +764,17 @@ fn ornith_write(path: &str, message: &str, n: usize) {
     let (mut bytes, mut made, mut at) = (Vec::new(), 0usize, ids.len());
     let stop = |id: u32| Some(id) == tk.eos || tk.is_mark(id);
     'all: while made < n {
-        if stop(gpu.toks()[at]) {
+        if stop(gpu.toks(0)[at]) {
             break;
         }
         let k = ahead.min(n - made);
         gpu.run(|enc| {
             for i in 0..k {
-                gpu.token(enc, at + i, at + i, true, true);
+                gpu.token(enc, 0, at + i, at + i, true, true);
             }
         });
         for i in 0..k {
-            let id = gpu.toks()[at + i];
+            let id = gpu.toks(0)[at + i];
             if stop(id) {
                 break 'all;
             }
@@ -875,6 +876,81 @@ fn main() {
     if a.len() >= 3 && a[2] == "oprof" {
         return ornith_prof(&a[1], a.get(3).and_then(|v| v.parse().ok()).unwrap_or(120));
     }
+    if a.len() >= 4 && a[2] == "otogether" {
+        // several messages, a conversation each, written together a token at a time (the likeliest each time)
+        let g = Gguf::parse(map(&a[1])).expect("gguf");
+        let tk = tok::Tokenizer::load(&g).expect("tokenizer");
+        let n: usize = std::env::var("KGPU_N").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
+        let msgs = &a[3..];
+        let gpu = ornith_gpu::Ornith::load(&g, 1024, msgs.len());
+        let best = |l: &[f32]| (0..l.len()).fold(0, |b, i| if l[i] > l[b] { i } else { b }) as u32;
+        let (mut pos, mut next, mut text, mut live) = (Vec::new(), Vec::new(), vec![Vec::new(); msgs.len()], vec![true; msgs.len()]);
+        for (slot, m) in msgs.iter().enumerate() {
+            let ids = tk.encode(&ornith::prompt(m));
+            gpu.toks(slot)[..ids.len()].copy_from_slice(&ids);
+            if ids.len() > 1 {
+                gpu.batch(slot, 0, 0, ids.len() - 1, false);
+            }
+            gpu.run(|enc| gpu.token(enc, slot, ids.len() - 1, ids.len() - 1, true, false));
+            next.push(best(gpu.logits()));
+            pos.push(ids.len());
+        }
+        let t = Instant::now();
+        let mut made = 0;
+        let prof = std::env::var("KGPU_PROF").is_ok();
+        let (mut costs, mut steps): (Vec<(&'static str, f64)>, usize) = (Vec::new(), 0);
+        for _ in 0..n {
+            let mut rows = Vec::new();
+            for slot in 0..msgs.len() {
+                if !live[slot] {
+                    continue;
+                }
+                if Some(next[slot]) == tk.eos || tk.is_mark(next[slot]) {
+                    live[slot] = false;
+                    continue;
+                }
+                tk.bytes(next[slot], &mut text[slot]);
+                gpu.toks(slot)[pos[slot]] = next[slot];
+                rows.push((slot, pos[slot]));
+            }
+            if rows.is_empty() {
+                break;
+            }
+            if rows.len() == 1 && std::env::var("KGPU_ALWAYS_STEP").is_err() {
+                let (slot, p) = rows[0];
+                gpu.run(|enc| gpu.token(enc, slot, p, p, true, false));
+                next[slot] = best(gpu.logits());
+            } else {
+                for (name, t) in gpu.step_timed(&rows, prof) {
+                    match costs.iter_mut().find(|(n, _)| *n == name) {
+                        Some(c) => c.1 += t,
+                        None => costs.push((name, t)),
+                    }
+                }
+                steps += 1;
+                for (i, (slot, _)) in rows.iter().enumerate() {
+                    next[*slot] = best(gpu.logits_of(i));
+                }
+            }
+            for (slot, _) in &rows {
+                pos[*slot] += 1;
+            }
+            made += rows.len();
+        }
+        let s = t.elapsed().as_secs_f64();
+        for (slot, tx) in text.iter().enumerate() {
+            println!("[{}] {}", slot, String::from_utf8_lossy(tx));
+        }
+        eprintln!("[{} conversations together: {} tokens in {:.2} s = {:.1} tok/s together]", msgs.len(), made, s, made as f64 / s);
+        if prof && steps > 0 {
+            let all: f64 = costs.iter().map(|c| c.1).sum();
+            for (name, t) in &costs {
+                eprintln!("   {:<14} {:>7.3} ms a step", name, t * 1e3 / steps as f64);
+            }
+            eprintln!("   {:<14} {:>7.3} ms a step", "together", all * 1e3 / steps as f64);
+        }
+        return;
+    }
     if a.len() >= 3 && a[2] == "serve" {
         return serve::serve(&a[1], a.get(3).and_then(|v| v.parse().ok()).unwrap_or(11598));
     }
@@ -883,13 +959,13 @@ fn main() {
         let g = Gguf::parse(map(&a[1])).expect("gguf");
         let tk = tok::Tokenizer::load(&g).expect("tokenizer");
         let ids = tk.encode(&ornith::prompt(&a[3]));
-        let gpu = ornith_gpu::Ornith::load(&g, (ids.len() + 8).next_multiple_of(4));
-        gpu.toks()[..ids.len()].copy_from_slice(&ids);
+        let gpu = ornith_gpu::Ornith::load(&g, (ids.len() + 8).next_multiple_of(4), 1);
+        gpu.toks(0)[..ids.len()].copy_from_slice(&ids);
         let mut sum: std::collections::BTreeMap<&str, (f64, usize)> = Default::default();
         let (mut at, last) = (0, ids.len() - 1);
         while at < last {
-            let n = (last - at).min(ornith_batch::BATCH);
-            for (name, s) in gpu.batch(at, at, n, true) {
+            let n = (last - at).min(ornith_batch::batch_max());
+            for (name, s) in gpu.batch(0, at, at, n, true) {
                 let e = sum.entry(name).or_default();
                 e.0 += s;
                 e.1 += 1;

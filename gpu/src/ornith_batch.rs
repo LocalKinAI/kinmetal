@@ -7,6 +7,11 @@ use metal::*;
 /// Tokens to a batch at most (the working buffers are made for this many).
 pub const BATCH: usize = 2048;
 
+/// Tokens to a batch as the callers cut a question up (KGPU_NB, for trying sizes; never more than BATCH).
+pub fn batch_max() -> usize {
+    std::env::var("KGPU_NB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(BATCH, |n| n.clamp(1, BATCH))
+}
+
 pub const SRC: &str = r#"
 struct Bp {
     uint ty, rows, cols, wbase;      // a matrix: its kind (0: 4 bits, 1: 6 bits, 2: floats), rows, numbers a row, where its first row begins
@@ -19,12 +24,13 @@ struct Bp {
     uint n_kv, cd, tok0, ty2;
     float eps, scale;
     uint xss, yss;                   // floats from one of a token's experts to the next, within the token's stretch (in, out)
-    uint xoff, slot, cap, padz;      // where a token's vector begins in its stretch; which of its experts (without a list); a list's room
+    uint hslot, sslot, kslot, pady;   // floats one conversation keeps: of the last q-k-v, of the state layers' matrices, of keys
+    uint xoff, slot, cap, padz;      // where a token's vector begins in its stretch; which of its experts (without a list); a list's room; (kind 3) floats from one number of a row to the next
 };
 
 // eight weights of a row (numbers kk .. kk + 8, kk a multiple of 8) as floats
 static inline void weights8(uint ty, const device uchar *W, const device uint *W4, const device float *WF, uint wbase, uint row, uint cols, uint kk,
-                            thread float4 &a, thread float4 &b) {
+                            uint stride, thread float4 &a, thread float4 &b) {
     if (ty == 0) {
         uint blk = wbase + (row * (cols / 256) + kk / 256) * 144;
         uint j = (kk % 256) / 32, l = kk % 32;
@@ -42,10 +48,15 @@ static inline void weights8(uint ty, const device uchar *W, const device uint *W
         float s = half_at(W + blk + 208) * float(as_type<char>(W[blk + 192 + w / 16]));
         a = (float4(as_type<uchar4>(((W4[ql] >> ls) & 0x0F0F0F0Fu) | (((W4[qh] >> hs) & 0x03030303u) << 4))) - 32.0f) * s;
         b = (float4(as_type<uchar4>(((W4[ql + 1] >> ls) & 0x0F0F0F0Fu) | (((W4[qh + 1] >> hs) & 0x03030303u) << 4))) - 32.0f) * s;
-    } else {
+    } else if (ty == 2) {
         const device float *f = WF + wbase + row * cols + kk;
         a = float4(f[0], f[1], f[2], f[3]);
         b = float4(f[4], f[5], f[6], f[7]);
+    } else {
+        // floats kept the other way about: number kk of row `row` is at kk * stride + row
+        const device float *f = WF + wbase + kk * stride + row;
+        a = float4(f[0], f[stride], f[2 * stride], f[3 * stride]);
+        b = float4(f[4 * stride], f[5 * stride], f[6 * stride], f[7 * stride]);
     }
 }
 
@@ -84,7 +95,7 @@ kernel void gemm(constant Bp &p [[buffer(0)]], const device uchar *W [[buffer(1)
     simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8>(0.0f), acc1 = acc0, acc2 = acc0, acc3 = acc0;
     for (uint k0 = 0; k0 < p.cols; k0 += 32) {
         float4 w0, w1;
-        weights8(p.ty, W, W4, WF, p.wbase, row, p.cols, k0 + part, w0, w1);
+        weights8(p.ty, W, W4, WF, p.wbase, row, p.cols, k0 + part, p.padz, w0, w1);
         float4 b0 = live ? x[xv + (k0 + part) / 4] : float4(0.0f), b1 = live ? x[xv + (k0 + part) / 4 + 1] : float4(0.0f);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint at = mine * 32 + part;
@@ -127,6 +138,102 @@ kernel void gemm(constant Bp &p [[buffer(0)]], const device uchar *W [[buffer(1)
         }
     }
 }
+
+// A piece of a row (64 weights, as `unit_q4k` and `unit_q6k` take them) times NV vectors: the weights are read
+// and made floats once, and each vector keeps one sum of four (more would not fit in a thread's registers). NV
+// is known when the program is built, so that nothing here is a loop when it runs.
+template <int NV>
+static inline void unit_q4k_n(const device uchar *W, const device uint *W4, const device float4 *x, uint xs4,
+                              uint row, uint pr, thread float4 *acc) {
+    uint blk = row + (pr / 4) * 144;
+    uint c = pr & 3;
+    float sc0, m0, sc1, m1;
+    scale_min(W + blk + 4, 2 * c, sc0, m0);
+    scale_min(W + blk + 4, 2 * c + 1, sc1, m1);
+    float d = half_at(W + blk), dm = half_at(W + blk + 2);
+    float s0 = d * sc0, o0 = dm * m0, s1 = d * sc1, o1 = dm * m1;
+    uint w4 = (blk + 16 + c * 32) / 4;
+    for (uint l = 0; l < 8; l++) {
+        uint v = W4[w4 + l];
+        float4 lo = float4(as_type<uchar4>(v & 0x0F0F0F0Fu)) * s0 - o0, hi = float4(as_type<uchar4>((v >> 4) & 0x0F0F0F0Fu)) * s1 - o1;
+        for (int t = 0; t < NV; t++) acc[t] += lo * x[t * xs4 + pr * 16 + l] + hi * x[t * xs4 + pr * 16 + 8 + l];
+    }
+}
+
+template <int NV>
+static inline void unit_q6k_n(const device uchar *W, const device uint *W4, const device float4 *x, uint xs4,
+                              uint row, uint un, thread float4 *acc) {
+    const uint lo = 0x0F0F0F0Fu, two = 0x03030303u;
+    uint blk = row + (un / 4) * 212;
+    uint n = (un >> 1) & 1, lh = un & 1;
+    uint ql = (blk + n * 64 + lh * 16) / 4, qh = (blk + 128 + n * 32 + lh * 16) / 4;
+    uint xb = (un / 4) * 64 + n * 32 + lh * 4;
+    const device uchar *sc = W + blk + 192 + n * 8 + lh;
+    float d = half_at(W + blk + 208);
+    float s1 = d * float(as_type<char>(sc[0])), s2 = d * float(as_type<char>(sc[2])), s3 = d * float(as_type<char>(sc[4])), s4 = d * float(as_type<char>(sc[6]));
+    for (uint i = 0; i < 4; i++) {
+        uint a = W4[ql + i], b = W4[ql + 8 + i], h = W4[qh + i];
+        float4 w1 = (float4(as_type<uchar4>((a & lo) | ((h & two) << 4))) - 32.0f) * s1;
+        float4 w2 = (float4(as_type<uchar4>((b & lo) | (((h >> 2) & two) << 4))) - 32.0f) * s2;
+        float4 w3 = (float4(as_type<uchar4>(((a >> 4) & lo) | (((h >> 4) & two) << 4))) - 32.0f) * s3;
+        float4 w4 = (float4(as_type<uchar4>(((b >> 4) & lo) | (((h >> 6) & two) << 4))) - 32.0f) * s4;
+        for (int t = 0; t < NV; t++) {
+            const device float4 *xv = x + t * xs4 + xb + i;
+            acc[t] += w1 * xv[0] + w2 * xv[8] + w3 * xv[16] + w4 * xv[24];
+        }
+    }
+}
+
+// A matrix times a few vectors (the tokens of a few conversations): 32 threads to a row as in the single-token
+// `mv`, a thread with every 32nd piece of the row. `pady`: rows the 32 take in turn. Built for NV vectors; of
+// them the first nt are real (the others are worked out from whatever lies after them, and dropped).
+template <int NV>
+static inline void mvr_body(constant Bp &p, const device uchar *W, const device uint *W4, const device float4 *WF,
+                            const device float4 *x, device float *y, uint3 tg, ushort ti, ushort sg) {
+    uint r0 = (tg.x * p.sgs + sg) * p.pady;
+    uint xs4 = p.xs / 4;
+    const device float4 *xv = x + p.xoff / 4;
+    for (uint k = 0; k < p.pady; k++) {
+        uint r = r0 + k;
+        if (r >= p.rows) return;
+        float4 acc[NV];
+        for (int t = 0; t < NV; t++) acc[t] = float4(0.0f);
+        if (p.ty == 0) {
+            uint row = p.wbase + r * (p.cols / 256) * 144;
+            for (uint u = ti; u < p.cols / 64; u += 32) unit_q4k_n<NV>(W, W4, xv, xs4, row, u, acc);
+        } else if (p.ty == 1) {
+            uint row = p.wbase + r * (p.cols / 256) * 212;
+            for (uint u = ti; u < p.cols / 64; u += 32) unit_q6k_n<NV>(W, W4, xv, xs4, row, u, acc);
+        } else {
+            uint w = (p.wbase + r * p.cols) / 4;
+            for (uint j = ti; j < p.cols / 4; j += 32) {
+                float4 wv = WF[w + j];
+                for (int t = 0; t < NV; t++) acc[t] += wv * xv[t * xs4 + j];
+            }
+        }
+        for (int t = 0; t < NV; t++) {
+            float v = simd_sum(acc[t].x + acc[t].y + acc[t].z + acc[t].w);
+            if (ti == 0 && uint(t) < p.nt) {
+                uint o = t * p.ys + p.yoff + r;
+                if (p.flags & 2) v += y[o];
+                y[o] = v;
+            }
+        }
+    }
+}
+
+#define MVR(NAME, NV) \
+kernel void NAME(constant Bp &p [[buffer(0)]], const device uchar *W [[buffer(1)]], const device uint *W4 [[buffer(2)]], \
+                 const device float4 *WF [[buffer(3)]], const device float4 *x [[buffer(4)]], device float *y [[buffer(5)]], \
+                 uint3 tg [[threadgroup_position_in_grid]], ushort ti [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) { \
+    mvr_body<NV>(p, W, W4, WF, x, y, tg, ti, sg); \
+}
+MVR(mvr1, 1)
+MVR(mvr2, 2)
+MVR(mvr3, 3)
+MVR(mvr4, 4)
+MVR(mvr6, 6)
+MVR(mvr8, 8)
 
 // nothing: put in an order's place to time the order by its absence (KGPU_OFF=name,name)
 kernel void nop_b(constant Bp &p [[buffer(0)]], uint i [[thread_position_in_grid]]) {
@@ -183,10 +290,13 @@ kernel void slotsum_b(constant Bp &p [[buffer(0)]], const device float *dout [[b
 
 // each token's row of the token matrix (4 bits), as floats
 kernel void embed_b(constant Bp &p [[buffer(0)]], const device uchar *W [[buffer(1)]], const device uint *tok [[buffer(2)]],
-                    device float *x [[buffer(3)]], uint2 g [[thread_position_in_grid]]) {
+                    device float *x [[buffer(3)]], const device uint *ri [[buffer(4)]], uint2 g [[thread_position_in_grid]]) {
     uint i = g.x, t = g.y;
     if (i >= p.d || t >= p.nt) return;
-    uint blk = tok[p.tok0 + t] * (p.d / 256) * 144 + (i / 256) * 144, j = (i % 256) / 32, l = i % 32;
+    // (flag 8, here and below: every row of the batch is a token of a conversation of its own; ri says which
+    // conversation and at which position)
+    uint place = (p.flags & 8) ? ri[2 * t] * p.n_ctx + ri[2 * t + 1] : p.tok0 + t;
+    uint blk = tok[place] * (p.d / 256) * 144 + (i / 256) * 144, j = (i % 256) / 32, l = i % 32;
     float sc, m;
     scale_min(W + blk + 4, j, sc, m);
     uint nib = (W[blk + 16 + (j / 2) * 32 + l] >> ((j & 1) * 4)) & 0xF;
@@ -213,22 +323,30 @@ kernel void norm_b(constant Bp &p [[buffer(0)]], const device float *x [[buffer(
 // a state layer's small convolution, for every token of the batch: this token's q-k-v and the three before it
 // (from the batch, or kept from before the batch), then silu
 kernel void conv_b(constant Bp &p [[buffer(0)]], const device float *raw [[buffer(1)]], const device float *hist [[buffer(2)]],
-                   const device float *F [[buffer(3)]], device float *out [[buffer(4)]], uint2 g [[thread_position_in_grid]]) {
+                   const device float *F [[buffer(3)]], device float *out [[buffer(4)]], const device uint *ri [[buffer(5)]],
+                   uint2 g [[thread_position_in_grid]]) {
     uint c = g.x, t = g.y;
     if (c >= p.cd || t >= p.nt) return;
-    uint pos = p.pos0 + t;
+    bool own = (p.flags & 8) != 0;
+    uint pos = own ? ri[2 * t + 1] : p.pos0 + t;
+    uint hb = p.lbase + (own ? ri[2 * t] * p.hslot : 0);
     float s = F[p.f0 + c * 4 + 3] * raw[t * p.cd + c];
     for (uint back = 1; back <= 3; back++) {
-        if (pos >= back) s += F[p.f0 + c * 4 + 3 - back] * (t >= back ? raw[(t - back) * p.cd + c] : hist[p.lbase + ((pos - back) % 3) * p.cd + c]);
+        if (pos >= back) s += F[p.f0 + c * 4 + 3 - back] * ((!own && t >= back) ? raw[(t - back) * p.cd + c] : hist[hb + ((pos - back) % 3) * p.cd + c]);
     }
     out[t * p.cd + c] = silu(s);
 }
 
 // the batch's last three q-k-v kept for the tokens to come
 kernel void keep_b(constant Bp &p [[buffer(0)]], const device float *raw [[buffer(1)]], device float *hist [[buffer(2)]],
-                   uint2 g [[thread_position_in_grid]]) {
+                   const device uint *ri [[buffer(3)]], uint2 g [[thread_position_in_grid]]) {
     uint c = g.x;
-    if (c >= p.cd || g.y >= p.nt || g.y >= 3) return;
+    if (c >= p.cd || g.y >= p.nt) return;
+    if (p.flags & 8) {
+        hist[p.lbase + ri[2 * g.y] * p.hslot + (ri[2 * g.y + 1] % 3) * p.cd + c] = raw[g.y * p.cd + c];
+        return;
+    }
+    if (g.y >= 3) return;
     uint t = p.nt - 1 - g.y;
     hist[p.lbase + ((p.pos0 + t) % 3) * p.cd + c] = raw[t * p.cd + c];
 }
@@ -262,6 +380,32 @@ kernel void delta_b(constant Bp &p [[buffer(0)]], const device float4 *c4 [[buff
     st[at] = s;
 }
 
+// A state layer's heart when every row of the batch is a token of a conversation of its own (see `delta`): a row
+// of a head's matrix of a conversation to 32 threads.
+kernel void delta_r(constant Bp &p [[buffer(0)]], const device float4 *c4 [[buffer(1)]], const device float *c [[buffer(2)]],
+                    const device float *ab [[buffer(3)]], const device float *F [[buffer(4)]], device float4 *st [[buffer(5)]],
+                    device float *o [[buffer(6)]], const device uint *ri [[buffer(7)]],
+                    uint3 tg [[threadgroup_position_in_grid]], ushort ti [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    uint r0 = tg.x * p.sgs + sg, per = p.nv * p.vd;
+    if (r0 >= p.nt * per) return;
+    uint t = r0 / per, r = r0 % per;
+    uint h = r / p.vd, i = r % p.vd, kh = h % p.nk;
+    uint cb = t * (p.cd / 4);
+    float4 q = c4[cb + (kh * p.kd) / 4 + ti], k = c4[cb + ((p.nk + kh) * p.kd) / 4 + ti];
+    q *= 1.0f / sqrt(simd_sum(dot(q, q)) + p.eps) / sqrt(float(p.kd));
+    k *= 1.0f / sqrt(simd_sum(dot(k, k)) + p.eps);
+    float al = ab[t * p.xs + h] + F[p.f1 + h];
+    float decay = exp((al > 20.0f ? al : log(1.0f + exp(al))) * F[p.f0 + h]);
+    float write = sigmoid(ab[t * p.xs + p.nv + h]);
+    uint at = (p.lbase + ri[2 * t] * p.sslot + (h * p.vd + i) * p.kd) / 4 + ti;
+    float4 s = st[at] * decay;
+    float d = (c[t * p.cd + 2 * p.nk * p.kd + h * p.vd + i] - simd_sum(dot(s, k))) * write;
+    s += k * d;
+    st[at] = s;
+    float out = simd_sum(dot(s, q));
+    if (ti == 0) o[t * p.ys + r] = out;
+}
+
 // a head's result through its norm, times silu of the gate: a group of threads to a head of a token
 kernel void normgate_b(constant Bp &p [[buffer(0)]], const device float *o [[buffer(1)]], const device float *z [[buffer(2)]],
                        const device float *F [[buffer(3)]], device float *y [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
@@ -281,10 +425,12 @@ kernel void normgate_b(constant Bp &p [[buffer(0)]], const device float *o [[buf
 // a table made once (a token's cosines and sines)
 kernel void aprep_b(constant Bp &p [[buffer(0)]], const device float *qg [[buffer(1)]], const device float *kv [[buffer(2)]],
                     const device float *F [[buffer(3)]], device float *qr [[buffer(4)]], device float *keys [[buffer(5)]],
-                    device float *vals [[buffer(6)]], const device float *turn [[buffer(7)]], uint3 tg [[threadgroup_position_in_grid]],
+                    device float *vals [[buffer(6)]], const device float *turn [[buffer(7)]], const device uint *ri [[buffer(8)]],
+                    uint3 tg [[threadgroup_position_in_grid]],
                     uint i [[thread_index_in_threadgroup]], ushort ti [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float part[32];
-    uint g = tg.x, t = tg.y, hd = p.hd, pos = p.pos0 + t;
+    bool own = (p.flags & 8) != 0;
+    uint g = tg.x, t = tg.y, hd = p.hd, pos = own ? ri[2 * t + 1] : p.pos0 + t;
     bool isq = g < p.n_head;
     const device float *v = isq ? qg + t * (p.n_head * 2 * hd) + g * 2 * hd : kv + t * (2 * p.n_kv * hd) + (g - p.n_head) * hd;
     uint nw = isq ? p.f0 : p.f1;
@@ -308,7 +454,7 @@ kernel void aprep_b(constant Bp &p [[buffer(0)]], const device float *qg [[buffe
         qr[t * (p.n_head * hd) + g * hd + i] = a;
     } else {
         uint kh = g - p.n_head;
-        uint at = p.lbase + (kh * p.n_ctx + pos) * hd + i;
+        uint at = p.lbase + (own ? ri[2 * t] * p.kslot : 0) + (kh * p.n_ctx + pos) * hd + i;
         keys[at] = a;
         vals[at] = kv[t * (2 * p.n_kv * hd) + (p.n_kv + kh) * hd + i];
     }
@@ -317,13 +463,15 @@ kernel void aprep_b(constant Bp &p [[buffer(0)]], const device float *qg [[buffe
 // one head's attention for one token of the batch (see `attend`): the token looks back as far as itself
 kernel void attend_b(constant Bp &p [[buffer(0)]], const device float4 *qr [[buffer(1)]], const device float4 *keys [[buffer(2)]],
                      const device float *vals [[buffer(3)]], device float *out [[buffer(4)]], const device float *qg [[buffer(5)]],
+                     const device uint *ri [[buffer(6)]],
                      uint3 tg [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]],
                      ushort ti [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float sh[2048];
     threadgroup float part[1024];
-    uint h = tg.x, tk = tg.y, hd = p.hd, n = p.pos0 + tk + 1;
+    bool own = (p.flags & 8) != 0;
+    uint h = tg.x, tk = tg.y, hd = p.hd, n = (own ? ri[2 * tk + 1] : p.pos0 + tk) + 1;
     uint q4 = (tk * p.n_head * hd + h * hd) / 4;
-    uint kb = p.lbase + (h / p.group) * p.n_ctx * hd;
+    uint kb = p.lbase + (own ? ri[2 * tk] * p.kslot : 0) + (h / p.group) * p.n_ctx * hd;
     float m = -INFINITY;
     for (uint t = i; t < n; t += 1024) {
         float4 a = float4(0.0f);
@@ -358,6 +506,45 @@ kernel void attend_b(constant Bp &p [[buffer(0)]], const device float4 *qr [[buf
         for (uint k = 0; k < stripes; k++) o += part[k * hd + i];
         out[tk * p.n_head * hd + h * hd + i] = o * sigmoid(qg[tk * p.n_head * 2 * hd + h * 2 * hd + hd + i]);
     }
+}
+
+// Attention for a batch as two products (see `batch`): between them, a token's scores for one head made shares.
+// A group of 1024 threads a token; a key past the token's own position gets no share (the product before worked
+// out a score for it all the same).
+kernel void attsm_b(constant Bp &p [[buffer(0)]], device float *scb [[buffer(1)]], uint3 tg [[threadgroup_position_in_grid]],
+                    uint i [[thread_index_in_threadgroup]], ushort ti [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float part[32];
+    device float *s = scb + tg.x * p.xs;
+    uint n = p.pos0 + tg.x + 1;
+    float m = -INFINITY;
+    for (uint k = i; k < n; k += 1024) m = max(m, s[k] * p.scale);
+    m = simd_max(m);
+    if (ti == 0) part[sg] = m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    m = part[0];
+    for (uint k = 1; k < 32; k++) m = max(m, part[k]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sum = 0.0f;
+    for (uint k = i; k < p.cols; k += 1024) {
+        float e = k < n ? exp(s[k] * p.scale - m) : 0.0f;
+        s[k] = e;
+        sum += e;
+    }
+    sum = simd_sum(sum);
+    if (ti == 0) part[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sum = 0.0f;
+    for (uint k = 0; k < 32; k++) sum += part[k];
+    float inv = 1.0f / sum;
+    for (uint k = i; k < n; k += 1024) s[k] *= inv;
+}
+
+// every head's result times sigmoid of its gate, for every token of the batch
+kernel void attgate_b(constant Bp &p [[buffer(0)]], device float *mixed [[buffer(1)]], const device float *qg [[buffer(2)]],
+                      uint2 g [[thread_position_in_grid]]) {
+    uint i = g.x, t = g.y, hd = p.hd;
+    if (i >= p.n_head * hd || t >= p.nt) return;
+    mixed[t * p.n_head * hd + i] *= sigmoid(qg[t * p.n_head * 2 * hd + (i / hd) * 2 * hd + hd + i % hd]);
 }
 
 // the gate of the expert every token goes through, for each token: 32 threads a token
@@ -453,7 +640,7 @@ kernel void down_b(constant Bp &p [[buffer(0)]], const device uchar *DE [[buffer
 }
 "#;
 
-pub const KERNELS: [&str; 19] = ["nop_b", "tiles_b", "gemm", "clear_b", "group_b", "silu_mul_b", "slotsum_b", "embed_b", "norm_b", "conv_b", "keep_b", "delta_b", "normgate_b", "aprep_b", "attend_b", "shgate_b", "route2_b", "gateup_b", "down_b"];
+pub const KERNELS: [&str; 28] = ["nop_b", "delta_r", "mvr1", "mvr2", "mvr3", "mvr4", "mvr6", "mvr8", "attsm_b", "attgate_b", "tiles_b", "gemm", "clear_b", "group_b", "silu_mul_b", "slotsum_b", "embed_b", "norm_b", "conv_b", "keep_b", "delta_b", "normgate_b", "aprep_b", "attend_b", "shgate_b", "route2_b", "gateup_b", "down_b"];
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -494,6 +681,10 @@ struct Bp {
     scale: f32,
     xss: u32,
     yss: u32,
+    hslot: u32,
+    sslot: u32,
+    kslot: u32,
+    pady: u32,
     xoff: u32,
     slot: u32,
     cap: u32,
@@ -514,6 +705,8 @@ pub struct Bufs {
     kv: Buffer,
     qr: Buffer,
     mixed: Buffer,
+    /// one head's scores, a stretch of n_ctx a token (attention as two products)
+    sc: Buffer,
     rt: Buffer,
     sel: Buffer,
     sw: Buffer,
@@ -529,7 +722,14 @@ pub struct Bufs {
     table: Buffer,
     /// a position's cosines and sines, for every position kept
     turn: Buffer,
+    /// when every row is a token of a conversation of its own: each row's conversation and position
+    ri: Buffer,
+    /// and what may follow each row's token
+    logits: Buffer,
 }
+
+/// Conversations that can take a step together at most.
+pub const TOGETHER: usize = 8;
 
 fn size(w: u64, h: u64) -> MTLSize {
     MTLSize { width: w, height: h, depth: 1 }
@@ -563,6 +763,7 @@ impl Bufs {
             kv: room(2 * o.n_kv * o.hd),
             qr: room(o.n_head * o.hd),
             mixed: room(o.n_head * o.hd),
+            sc: room(n_ctx),
             rt: room(RT),
             sel: room(16),
             sw: room(16),
@@ -574,6 +775,8 @@ impl Bufs {
             list: dev.new_buffer((256 * BATCH * 4) as u64 + 64, shared),
             table: dev.new_buffer(((BATCH * o.n_used / 32 + 256) * 4) as u64 + 64, shared),
             turn: dev.new_buffer_with_data(turn.as_ptr() as *const _, (turn.len() * 4) as u64, shared),
+            ri: dev.new_buffer((BATCH * 2 * 4) as u64 + 64, shared),
+            logits: dev.new_buffer((TOGETHER * o.n_vocab * 4) as u64 + 64, shared),
         }
     }
 }
@@ -606,6 +809,9 @@ impl Ornith {
             scale: 1.0 / (c.hd as f32).sqrt(),
             sgs: 2,
             cap: BATCH as u32,
+            hslot: self.hs as u32,
+            sslot: self.ss as u32,
+            kslot: self.ks as u32,
             ..Bp::default()
         }
     }
@@ -633,7 +839,17 @@ impl Ornith {
             None => (2, floats.1, floats.2, floats.0, &self.f),
         };
         let p = Bp { ty, rows: rows as u32, cols: cols as u32, wbase, xs: x.1 as u32, ys: y.1 as u32, yoff: y.2 as u32, flags: if add { 2 } else { 0 }, ..*b };
-        self.gemm_go(enc, &p, buf, x.0, y.0, 1);
+        if b.flags & 8 != 0 {
+            // a few conversations' tokens: a row to 32 threads, its weights read once for all of them
+            assert!(p.nt as usize <= TOGETHER && cols % 256 == 0 && wbase % 4 == 0 && x.1 % 4 == 0);
+            let rps = if rows > 100_000 { self.out_rps } else { 1 };
+            let p = Bp { pady: rps as u32, sgs: 2, ..p };
+            let kernel = ["mvr1", "mvr2", "mvr3", "mvr4", "mvr6", "mvr6", "mvr8", "mvr8"][p.nt as usize - 1];
+            self.bset(enc, kernel, &p, &[(1, buf), (2, buf), (3, &self.f), (4, x.0), (5, y.0)]);
+            enc.dispatch_thread_groups(size((rows as u64).div_ceil(2 * rps), 1), size(64, 1));
+            return;
+        }
+        self.gemm_go(enc, &p, buf, &self.f, x.0, y.0, 1);
     }
 
     /// The same for the experts: `listed`, each expert's matrix (rows `rows` each) times the vectors of the
@@ -641,12 +857,12 @@ impl Ornith {
     /// that expert's place in a token's stretch. x and y: (buffer, floats a token, floats one of its experts).
     fn gemm_x(&self, enc: &ComputeCommandEncoderRef, b: &Bp, w: &crate::ornith_gpu::Wt, rows: usize, listed: bool, x: (&Buffer, usize, usize), y: (&Buffer, usize, usize)) {
         let p = Bp { ty: w.ty, rows: rows as u32, cols: w.cols as u32, xs: x.1 as u32, xss: x.2 as u32, ys: y.1 as u32, yss: y.2 as u32, slot: self.c.n_used as u32, flags: if listed { 4 } else { 0 }, ..*b };
-        self.gemm_go(enc, &p, &w.buf, x.0, y.0, if listed { self.c.n_exp } else { 1 });
+        self.gemm_go(enc, &p, &w.buf, &self.f, x.0, y.0, if listed { self.c.n_exp } else { 1 });
     }
 
-    fn gemm_go(&self, enc: &ComputeCommandEncoderRef, p: &Bp, w: &Buffer, x: &Buffer, y: &Buffer, experts: usize) {
+    fn gemm_go(&self, enc: &ComputeCommandEncoderRef, p: &Bp, w: &Buffer, wf: &Buffer, x: &Buffer, y: &Buffer, experts: usize) {
         assert!(p.rows % 32 == 0 && p.cols % 32 == 0, "a matrix the batch product cannot cut into its squares");
-        self.bset(enc, "gemm", p, &[(1, w), (2, w), (3, &self.f), (4, x), (5, y), (6, &self.batch.cnt), (7, &self.batch.list), (8, &self.batch.table)]);
+        self.bset(enc, "gemm", p, &[(1, w), (2, w), (3, wf), (4, x), (5, y), (6, &self.batch.cnt), (7, &self.batch.list), (8, &self.batch.table)]);
         // along the vectors: the batch's tokens in 32s, or (with lists) as many squares as the table can hold
         let across = if experts > 1 { (p.nt as u64 * self.c.n_used as u64) / 32 + experts as u64 } else { (p.nt as u64).div_ceil(32) };
         enc.dispatch_thread_groups(MTLSize { width: across, height: p.rows as u64 / 32, depth: 1 }, size(128, 1));
@@ -662,21 +878,47 @@ impl Ornith {
     /// through every layer. Nothing is said about what follows them: the caller reads the batch's last token
     /// again by itself if it wants that — no: the last token is left out by the caller and read by `token`.
     /// Sent and waited for here. With `prof`, every order by itself, and how long each took (name, seconds).
-    pub fn batch(&self, pos0: usize, tok0: usize, nt: usize, prof: bool) -> Vec<(&'static str, f64)> {
-        objc::rc::autoreleasepool(|| self.batch_in(pos0, tok0, nt, prof))
+    pub fn batch(&self, slot: usize, pos0: usize, tok0: usize, nt: usize, prof: bool) -> Vec<(&'static str, f64)> {
+        objc::rc::autoreleasepool(|| self.batch_in(slot, pos0, tok0, nt, prof, None))
     }
 
-    fn batch_in(&self, pos0: usize, tok0: usize, nt: usize, prof: bool) -> Vec<(&'static str, f64)> {
+    /// Several conversations take a token each, together: `rows` are (conversation, position), and each
+    /// conversation's token is at that position among its tokens. Every matrix is read once for all of them.
+    /// What may follow each is then in `logits_of(row)`. Sent and waited for here.
+    pub fn step(&self, rows: &[(usize, usize)]) {
+        self.step_timed(rows, false);
+    }
+
+    /// `step`, and with `prof` what each kind of order took by itself.
+    pub fn step_timed(&self, rows: &[(usize, usize)], prof: bool) -> Vec<(&'static str, f64)> {
+        assert!(!rows.is_empty() && rows.len() <= TOGETHER && rows.iter().all(|(s, p)| *s < self.slots && *p < self.n_ctx));
+        // SAFETY: the buffer has room for BATCH rows, and the graphics processor is not at work
+        let ri = unsafe { std::slice::from_raw_parts_mut(self.batch.ri.contents() as *mut u32, rows.len() * 2) };
+        for (i, (slot, pos)) in rows.iter().enumerate() {
+            (ri[2 * i], ri[2 * i + 1]) = (*slot as u32, *pos as u32);
+        }
+        objc::rc::autoreleasepool(|| self.batch_in(0, 0, 0, rows.len(), prof, Some(rows)))
+    }
+
+    /// What may follow the token of row `row` of the last `step`.
+    pub fn logits_of(&self, row: usize) -> &[f32] {
+        assert!(row < TOGETHER);
+        // SAFETY: the buffer holds TOGETHER rows of the vocabulary, and the graphics processor is not at work
+        unsafe { std::slice::from_raw_parts((self.batch.logits.contents() as *const f32).add(row * self.c.n_vocab), self.c.n_vocab) }
+    }
+
+    fn batch_in(&self, slot: usize, pos0: usize, tok0: usize, nt: usize, prof: bool, rows: Option<&[(usize, usize)]>) -> Vec<(&'static str, f64)> {
         assert!(nt >= 1 && nt <= BATCH && pos0 + nt <= self.n_ctx);
+        let own = rows.is_some();
         let mut seg = Seg::new(&self.queue, prof);
         let mut enc = seg.enc;
         let (c, w) = (&self.c, &self.batch);
-        let b = self.bp(pos0, nt);
+        let b = Bp { flags: if own { 8 } else { 0 }, ..self.bp(pos0, nt) };
         let (d, cd, di) = (c.d, c.conv_dim(), c.d_inner);
         // a few tokens: each one's experts by themselves; many: the experts' matrices once for all who picked them
-        let grouped = std::env::var("KGPU_GROUPED").ok().and_then(|v| v.parse::<usize>().ok()).map_or(nt >= 64, |v| nt >= v);
+        let grouped = !own && std::env::var("KGPU_GROUPED").ok().and_then(|v| v.parse::<usize>().ok()).map_or(nt >= 64, |v| nt >= v);
         let ntu = nt as u64;
-        self.bset(enc, "embed_b", &Bp { tok0: tok0 as u32, xs: d as u32, ..b }, &[(1, &self.embd.buf), (2, &self.tok), (3, &w.x)]);
+        self.bset(enc, "embed_b", &Bp { tok0: (slot * self.n_ctx + tok0) as u32, xs: d as u32, ..b }, &[(1, &self.embd.buf), (2, &self.tok), (3, &w.x), (4, &w.ri)]);
         enc.dispatch_threads(size(d as u64, ntu), size(64, 1));
         enc = seg.mark("embed_b");
         for l in &self.layers {
@@ -692,16 +934,21 @@ impl Ornith {
                 enc = seg.mark("products");
                 self.gemm(enc, &b, Some(beta), none, (&w.h, d), (&w.ab, 2 * c.v_heads, c.v_heads), false);
                 enc = seg.mark("products");
-                let kept = Bp { lbase: (l.nth * 3 * cd) as u32, f0: l.conv, ..b };
-                self.bset(enc, "conv_b", &kept, &[(1, &w.raw), (2, &self.hist), (3, &self.f), (4, &w.conv)]);
+                let kept = Bp { lbase: (slot * self.hs + l.nth * 3 * cd) as u32, f0: l.conv, ..b };
+                self.bset(enc, "conv_b", &kept, &[(1, &w.raw), (2, &self.hist), (3, &self.f), (4, &w.conv), (5, &w.ri)]);
                 enc.dispatch_threads(size(cd as u64, ntu), size(64, 1));
                 enc = seg.mark("conv_b");
-                self.bset(enc, "keep_b", &kept, &[(1, &w.raw), (2, &self.hist)]);
-                enc.dispatch_threads(size(cd as u64, ntu.min(3)), size(64, 1));
+                self.bset(enc, "keep_b", &kept, &[(1, &w.raw), (2, &self.hist), (3, &w.ri)]);
+                enc.dispatch_threads(size(cd as u64, if own { ntu } else { ntu.min(3) }), size(64, 1));
                 enc = seg.mark("keep_b");
-                let p = Bp { lbase: (l.nth * c.v_heads * c.v_dim * c.k_dim) as u32, f0: l.a, f1: l.dt, xs: 2 * c.v_heads as u32, ys: di as u32, ..b };
-                self.bset(enc, "delta_b", &p, &[(1, &w.conv), (2, &w.conv), (3, &w.ab), (4, &self.f), (5, &self.state), (6, &w.o)]);
-                self.brows(enc, c.v_heads * c.v_dim);
+                let p = Bp { lbase: (slot * self.ss + l.nth * c.v_heads * c.v_dim * c.k_dim) as u32, f0: l.a, f1: l.dt, xs: 2 * c.v_heads as u32, ys: di as u32, ..b };
+                if own {
+                    self.bset(enc, "delta_r", &p, &[(1, &w.conv), (2, &w.conv), (3, &w.ab), (4, &self.f), (5, &self.state), (6, &w.o), (7, &w.ri)]);
+                    self.brows(enc, nt * c.v_heads * c.v_dim);
+                } else {
+                    self.bset(enc, "delta_b", &p, &[(1, &w.conv), (2, &w.conv), (3, &w.ab), (4, &self.f), (5, &self.state), (6, &w.o)]);
+                    self.brows(enc, c.v_heads * c.v_dim);
+                }
                 enc = seg.mark("delta_b");
                 self.bset(enc, "normgate_b", &Bp { f0: l.snorm, xs: di as u32, ..b }, &[(1, &w.o), (2, &w.z), (3, &self.f), (4, &w.y)]);
                 enc.dispatch_thread_groups(size(c.v_heads as u64, ntu), size(c.v_dim as u64, 1));
@@ -717,13 +964,35 @@ impl Ornith {
                 enc = seg.mark("products");
                 self.gemm(enc, &b, Some(v), none, (&w.h, d), (&w.kv, kvs, c.n_kv * c.hd), false);
                 enc = seg.mark("products");
-                let at = Bp { lbase: (l.nth * c.n_kv * self.n_ctx * c.hd) as u32, f0: l.qn, f1: l.kn, ..b };
-                self.bset(enc, "aprep_b", &at, &[(1, &w.qg), (2, &w.kv), (3, &self.f), (4, &w.qr), (5, &self.keys), (6, &self.vals), (7, &w.turn)]);
+                let at = Bp { lbase: (slot * self.ks + l.nth * c.n_kv * self.n_ctx * c.hd) as u32, f0: l.qn, f1: l.kn, ..b };
+                self.bset(enc, "aprep_b", &at, &[(1, &w.qg), (2, &w.kv), (3, &self.f), (4, &w.qr), (5, &self.keys), (6, &self.vals), (7, &w.turn), (8, &w.ri)]);
                 enc.dispatch_thread_groups(size((c.n_head + c.n_kv) as u64, ntu), size(c.hd as u64, 1));
                 enc = seg.mark("aprep_b");
-                self.bset(enc, "attend_b", &at, &[(1, &w.qr), (2, &self.keys), (3, &self.vals), (4, &w.mixed), (5, &w.qg)]);
-                enc.dispatch_thread_groups(size(c.n_head as u64, ntu), size(1024, 1));
-                enc = seg.mark("attend_b");
+                if grouped && std::env::var("KGPU_ATT").map_or(true, |v| v != "0") {
+                    // Many tokens: a head's scores for all of them are one product (keys x questions), their
+                    // mixing another (shares x values), with the shares made between the two. Keys past a token's
+                    // own position are worked out and then given no share.
+                    let seen = (pos0 + nt).next_multiple_of(32);
+                    for h in 0..c.n_head {
+                        let kv = at.lbase + ((h / (c.n_head / c.n_kv)) * self.n_ctx * c.hd) as u32;
+                        let p = Bp { ty: 2, rows: seen as u32, cols: c.hd as u32, wbase: kv, xs: hs as u32, xoff: (h * c.hd) as u32, ys: self.n_ctx as u32, ..b };
+                        self.gemm_go(enc, &p, &self.keys, &self.keys, &w.qr, &w.sc, 1);
+                        enc = seg.mark("attention's products");
+                        self.bset(enc, "attsm_b", &Bp { xs: self.n_ctx as u32, cols: seen as u32, ..b }, &[(1, &w.sc)]);
+                        enc.dispatch_thread_groups(size(ntu, 1), size(1024, 1));
+                        enc = seg.mark("attsm_b");
+                        let p = Bp { ty: 3, rows: c.hd as u32, cols: seen as u32, wbase: kv, padz: c.hd as u32, xs: self.n_ctx as u32, ys: hs as u32, yoff: (h * c.hd) as u32, ..b };
+                        self.gemm_go(enc, &p, &self.vals, &self.vals, &w.sc, &w.mixed, 1);
+                        enc = seg.mark("attention's products");
+                    }
+                    self.bset(enc, "attgate_b", &b, &[(1, &w.mixed), (2, &w.qg)]);
+                    enc.dispatch_threads(size(hs as u64, ntu), size(64, 1));
+                    enc = seg.mark("attgate_b");
+                } else {
+                    self.bset(enc, "attend_b", &at, &[(1, &w.qr), (2, &self.keys), (3, &self.vals), (4, &w.mixed), (5, &w.qg), (6, &w.ri)]);
+                    enc.dispatch_thread_groups(size(c.n_head as u64, ntu), size(1024, 1));
+                    enc = seg.mark("attend_b");
+                }
                 self.gemm(enc, &b, Some(&l.out), none, (&w.mixed, hs), (&w.x, d, 0), true);
                 enc = seg.mark("products");
             }
@@ -781,6 +1050,13 @@ impl Ornith {
                 self.brows(enc, nt * d);
                 enc = seg.mark("down_b");
             }
+        }
+        if own {
+            // what may follow each conversation's token
+            self.norm_b(enc, &b, self.out_norm);
+            enc = seg.mark("norm_b");
+            self.gemm(enc, &b, Some(&self.output), (0, 0, 0), (&w.h, d), (&w.logits, c.n_vocab, 0), false);
+            enc = seg.mark("products");
         }
         let _ = enc;
         seg.finish()

@@ -560,6 +560,9 @@ pub(crate) struct Layer {
     pub(crate) nth: usize,
 }
 
+/// Places a conversation has for copies of what its state layers keep (see `keep`).
+pub const MARKS: usize = 2;
+
 pub struct Ornith {
     pub c: Cfg,
     pub n_ctx: usize,
@@ -574,6 +577,9 @@ pub struct Ornith {
     pub(crate) h: Buffer,
     pub(crate) hist: Buffer,
     pub(crate) state: Buffer,
+    /// copies of one conversation's stretch of the two, taken before the graphics processor writes several tokens by itself
+    hist_was: Buffer,
+    state_was: Buffer,
     pub(crate) qkvc: Buffer,
     pub(crate) z: Buffer,
     pub(crate) ab: Buffer,
@@ -596,6 +602,11 @@ pub struct Ornith {
     /// rows 32 threads take in turn: in the products of a layer's inputs, of the experts' gate and up, of their down, of a layer's way out
     pub(crate) rps: [u64; 4],
     pub bytes: usize,
+    pub slots: usize,
+    /// floats one conversation keeps: of the state layers' last q-k-v, of their matrices, of attention's keys (and values)
+    pub(crate) hs: usize,
+    pub(crate) ss: usize,
+    pub(crate) ks: usize,
     /// working room for reading many tokens in one go
     pub(crate) batch: crate::ornith_batch::Bufs,
 }
@@ -605,7 +616,8 @@ fn size(n: u64) -> MTLSize {
 }
 
 impl Ornith {
-    pub fn load(g: &Gguf, n_ctx: usize) -> Ornith {
+    /// `slots`: how many conversations it can keep at once (each has its own state, keys and values, and tokens).
+    pub fn load(g: &Gguf, n_ctx: usize, slots: usize) -> Ornith {
         let c = Cfg::read(g);
         assert!(c.k_dim == 128 && c.v_dim % 32 == 0 && c.v_dim <= 1024 && c.hd % 32 == 0 && 1024 % c.hd == 0 && c.n_exp == 256 && c.n_used <= 16 && c.d % 256 == 0 && c.ff_exp % 256 == 0 && c.d_conv == 4 && n_ctx <= 2048, "sizes this build cannot run");
         let dev = Device::system_default().expect("no graphics processor");
@@ -707,8 +719,10 @@ impl Ornith {
             f,
             x: room(c.d),
             h: room(c.d),
-            hist: room(n_state * 3 * c.conv_dim()),
-            state: room(n_state * c.v_heads * c.v_dim * c.k_dim),
+            hist: room(slots * n_state * 3 * c.conv_dim()),
+            state: room(slots * n_state * c.v_heads * c.v_dim * c.k_dim),
+            hist_was: room((1 + MARKS * slots) * n_state * 3 * c.conv_dim()),
+            state_was: room((1 + MARKS * slots) * n_state * c.v_heads * c.v_dim * c.k_dim),
             qkvc: room(c.conv_dim()),
             z: room(c.d_inner),
             ab: room(2 * c.v_heads),
@@ -717,15 +731,19 @@ impl Ornith {
             qg: room(c.n_head * 2 * c.hd),
             kv: room(2 * c.n_kv * c.hd),
             qr: room(c.n_head * c.hd),
-            keys: room(n_attn * c.n_kv * n_ctx * c.hd),
-            vals: room(n_attn * c.n_kv * n_ctx * c.hd),
+            keys: room(slots * n_attn * c.n_kv * n_ctx * c.hd),
+            vals: room(slots * n_attn * c.n_kv * n_ctx * c.hd),
             mixed: room(c.n_head * c.hd),
             rt: room(c.n_exp + 4),
             sel: room(16),
             sw: room(16),
             act: room((c.n_used + 1) * c.ff_exp),
             logits: room(c.n_vocab),
-            tok: room(n_ctx),
+            tok: room(slots * n_ctx),
+            slots,
+            hs: n_state * 3 * c.conv_dim(),
+            ss: n_state * c.v_heads * c.v_dim * c.k_dim,
+            ks: n_attn * c.n_kv * n_ctx * c.hd,
             batch: crate::ornith_batch::Bufs::new(&dev, &c, n_ctx),
             sgs: env("KGPU_ROWS", 2),
             out_rps: env("KGPU_OUT_RPS", 4),
@@ -816,15 +834,15 @@ impl Ornith {
     }
 
     /// The orders of layer `il` for the token at position `pos`.
-    pub fn layer(&self, enc: &ComputeCommandEncoderRef, il: usize, pos: usize) {
-        self.layer_only(enc, il, pos, None)
+    pub fn layer(&self, enc: &ComputeCommandEncoderRef, slot: usize, il: usize, pos: usize) {
+        self.layer_only(enc, slot, il, pos, None)
     }
 
     /// The names of a layer's orders, in order (a state layer's, then an attention layer's where they differ).
     pub const ORDERS: [&'static str; 13] = ["norm", "q k v, gate, alpha, beta | q k v", "-", "-", "- | turn and keep", "state | attend", "norm and gate | -", "out", "-", "norm and router", "pick experts", "experts' gate and up", "experts' down"];
 
     /// The same, or with `only` just one of its orders (for timing each by itself).
-    pub fn layer_only(&self, enc: &ComputeCommandEncoderRef, il: usize, pos: usize, only: Option<usize>) {
+    pub fn layer_only(&self, enc: &ComputeCommandEncoderRef, slot: usize, il: usize, pos: usize, only: Option<usize>) {
         let on = |k: usize| only.map_or(true, |o| o == k);
         let c = &self.c;
         let l = &self.layers[il];
@@ -834,11 +852,11 @@ impl Ornith {
         }
         if let (Some(qkv), Some(z), Some(alpha), Some(beta)) = (&l.qkv, &l.z, &l.alpha, &l.beta) {
             let cd = c.conv_dim();
-            let kept = R { lbase: (l.nth * 3 * cd) as u32, f0: l.conv, ..b };
+            let kept = R { lbase: (slot * self.hs + l.nth * 3 * cd) as u32, f0: l.conv, ..b };
             if on(1) {
                 self.mvn(enc, pos, &self.h, &[(qkv, &self.qkvc, 0), (z, &self.z, 0), (alpha, &self.ab, 0), (beta, &self.ab, c.v_heads)], Some((kept.lbase, kept.f0)));
             }
-            let p = R { lbase: (l.nth * c.v_heads * c.v_dim * c.k_dim) as u32, f0: l.a, f1: l.dt, ..b };
+            let p = R { lbase: (slot * self.ss + l.nth * c.v_heads * c.v_dim * c.k_dim) as u32, f0: l.a, f1: l.dt, ..b };
             if on(5) {
                 self.set(enc, "delta", &p, &[(1, &self.qkvc), (2, &self.qkvc), (3, &self.ab), (4, &self.f), (5, &self.state), (6, &self.o)]);
                 self.rows(enc, c.v_heads * c.v_dim, 1);
@@ -864,7 +882,7 @@ impl Ornith {
                 turn[2 * i + 1] = theta.sin();
                 theta *= theta_scale;
             }
-            let at = R { lbase: (l.nth * c.n_kv * self.n_ctx * c.hd) as u32, f0: l.qn, f1: l.kn, ..b };
+            let at = R { lbase: (slot * self.ks + l.nth * c.n_kv * self.n_ctx * c.hd) as u32, f0: l.qn, f1: l.kn, ..b };
             if on(4) {
                 self.set(enc, "aprep", &at, &[(1, &self.qg), (2, &self.kv), (3, &self.f), (4, &self.qr), (5, &self.keys), (6, &self.vals)]);
                 enc.set_bytes(7, (c.n_rot * 4) as u64, turn.as_ptr() as *const _);
@@ -899,8 +917,8 @@ impl Ornith {
         }
     }
 
-    pub fn embed(&self, enc: &ComputeCommandEncoderRef, pos: usize, tok: usize) {
-        let p = R { tok: tok as u32, nsb: (self.c.d / 256) as u32, ..self.base(pos) };
+    pub fn embed(&self, enc: &ComputeCommandEncoderRef, slot: usize, pos: usize, tok: usize) {
+        let p = R { tok: (slot * self.n_ctx + tok) as u32, nsb: (self.c.d / 256) as u32, ..self.base(pos) };
         self.set(enc, "embed", &p, &[(1, &self.embd.buf), (2, &self.tok), (3, &self.x)]);
         enc.dispatch_threads(size(self.c.d as u64), size(64));
     }
@@ -916,24 +934,88 @@ impl Ornith {
         }
     }
 
-    /// The orders for one token: the token at place `tok` taken in at position `pos`.
-    pub fn token(&self, enc: &ComputeCommandEncoderRef, pos: usize, tok: usize, want: bool, pick: bool) {
-        self.embed(enc, pos, tok);
+    /// The orders for one token of conversation `slot`: the token at its place `tok` taken in at position `pos`.
+    pub fn token(&self, enc: &ComputeCommandEncoderRef, slot: usize, pos: usize, tok: usize, want: bool, pick: bool) {
+        self.embed(enc, slot, pos, tok);
         for il in 0..self.c.n_layer {
-            self.layer(enc, il, pos);
+            self.layer(enc, slot, il, pos);
         }
         if want {
-            self.head(enc, pos, pick.then_some(tok + 1));
+            self.head(enc, pos, pick.then_some(slot * self.n_ctx + tok + 1));
         }
     }
 
-    /// Everything kept of a conversation forgotten: the state layers' matrices and their last q-k-v. (Keys and
+    /// Everything conversation `slot` keeps forgotten: the state layers' matrices and their last q-k-v. (Keys and
     /// values need no forgetting: a token reads none past its own position.)
-    pub fn reset(&self) {
-        for b in [&self.hist, &self.state] {
-            // SAFETY: the buffer is that long, and the graphics processor is not at work when this is called
-            unsafe { std::ptr::write_bytes(b.contents() as *mut u8, 0, b.length() as usize) };
+    pub fn reset(&self, slot: usize) {
+        for (b, per) in [(&self.hist, self.hs), (&self.state, self.ss)] {
+            // SAFETY: the buffer holds that stretch, and the graphics processor is not at work when this is called
+            unsafe { std::ptr::write_bytes((b.contents() as *mut u8).add(slot * per * 4), 0, per * 4) };
         }
+    }
+
+    /// What the state layers have kept of conversation `slot` copied aside, to its place `mark` (fewer than MARKS).
+    pub fn keep(&self, slot: usize, mark: usize) {
+        assert!(slot < self.slots && mark < MARKS);
+        let at = 1 + slot * MARKS + mark;
+        objc::rc::autoreleasepool(|| {
+            let cb = self.queue.new_command_buffer();
+            let blit = cb.new_blit_command_encoder();
+            blit.copy_from_buffer(&self.hist, (slot * self.hs * 4) as u64, &self.hist_was, (at * self.hs * 4) as u64, (self.hs * 4) as u64);
+            blit.copy_from_buffer(&self.state, (slot * self.ss * 4) as u64, &self.state_was, (at * self.ss * 4) as u64, (self.ss * 4) as u64);
+            blit.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+        });
+    }
+
+    /// The state layers of conversation `slot` as they were when `keep` copied them to `mark`. (The tokens
+    /// taken in since are forgotten; attention's keys and values need no putting back, a token reads none
+    /// past its own position.)
+    pub fn back(&self, slot: usize, mark: usize) {
+        assert!(slot < self.slots && mark < MARKS);
+        let at = 1 + slot * MARKS + mark;
+        objc::rc::autoreleasepool(|| {
+            let cb = self.queue.new_command_buffer();
+            let blit = cb.new_blit_command_encoder();
+            blit.copy_from_buffer(&self.hist_was, (at * self.hs * 4) as u64, &self.hist, (slot * self.hs * 4) as u64, (self.hs * 4) as u64);
+            blit.copy_from_buffer(&self.state_was, (at * self.ss * 4) as u64, &self.state, (slot * self.ss * 4) as u64, (self.ss * 4) as u64);
+            blit.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+        });
+    }
+
+    /// As `run`, with what the state layers have kept of conversation `slot` copied aside first: if the orders
+    /// take in tokens that turn out not to belong to the conversation (the graphics processor writing on past
+    /// the reply's end), `restore` puts the engine back where it was before them.
+    pub fn run_kept(&self, slot: usize, f: impl FnOnce(&ComputeCommandEncoderRef)) {
+        objc::rc::autoreleasepool(|| {
+            let cb = self.queue.new_command_buffer();
+            let blit = cb.new_blit_command_encoder();
+            blit.copy_from_buffer(&self.hist, (slot * self.hs * 4) as u64, &self.hist_was, 0, (self.hs * 4) as u64);
+            blit.copy_from_buffer(&self.state, (slot * self.ss * 4) as u64, &self.state_was, 0, (self.ss * 4) as u64);
+            blit.end_encoding();
+            let enc = cb.new_compute_command_encoder();
+            f(enc);
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            assert!(cb.status() == MTLCommandBufferStatus::Completed, "the graphics processor did not finish its orders");
+        });
+    }
+
+    /// Conversation `slot`'s state layers as they were before the last `run_kept` (of the same conversation).
+    pub fn restore(&self, slot: usize) {
+        objc::rc::autoreleasepool(|| {
+            let cb = self.queue.new_command_buffer();
+            let blit = cb.new_blit_command_encoder();
+            blit.copy_from_buffer(&self.hist_was, 0, &self.hist, (slot * self.hs * 4) as u64, (self.hs * 4) as u64);
+            blit.copy_from_buffer(&self.state_was, 0, &self.state, (slot * self.ss * 4) as u64, (self.ss * 4) as u64);
+            blit.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+        });
     }
 
     /// Orders written by `f`, sent, and waited for.
@@ -949,9 +1031,11 @@ impl Ornith {
         });
     }
 
-    pub fn toks(&self) -> &mut [u32] {
-        // SAFETY: the buffer is n_ctx tokens long, and the graphics processor is not at work when this is called
-        unsafe { std::slice::from_raw_parts_mut(self.tok.contents() as *mut u32, self.n_ctx) }
+    /// A conversation's tokens.
+    pub fn toks(&self, slot: usize) -> &mut [u32] {
+        assert!(slot < self.slots);
+        // SAFETY: the buffer is n_ctx tokens a conversation long, and the graphics processor is not at work when this is called
+        unsafe { std::slice::from_raw_parts_mut((self.tok.contents() as *mut u32).add(slot * self.n_ctx), self.n_ctx) }
     }
 
     pub fn logits(&self) -> &[f32] {

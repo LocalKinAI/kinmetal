@@ -130,7 +130,8 @@ impl Ask {
         }
     }
 
-    fn numbers(c: &Cost) -> String {
+    /// The counts and times at the end of an answer in Ollama's dialect.
+    pub fn numbers(c: &Cost) -> String {
         let ns = |s: f64| (s * 1e9) as u64;
         format!(
             "\"done\":true,\"done_reason\":\"{}\",\"total_duration\":{},\"load_duration\":0,\"prompt_eval_count\":{},\"prompt_eval_duration\":{},\"eval_count\":{},\"eval_duration\":{}",
