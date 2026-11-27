@@ -13,3 +13,7 @@ bench = false
 [dependencies]
 kinfer-core = { path = "../infer" }
 smoltcp = { version = "0.14", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp"] }
+
+[features]
+# where a token's time goes, printed on the serial line after every reply
+prof = ["kinfer-core/prof"]

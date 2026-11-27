@@ -5,3 +5,7 @@ edition = "2021"
 
 [dependencies]
 libm = "0.2"
+
+[features]
+# where a token's time goes (counts of the processor's clock, 64-bit ARM only)
+prof = []

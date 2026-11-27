@@ -71,6 +71,10 @@ impl Machine<'_> {
             self.seen.push(*id);
         }
         let t1 = arch::seconds();
+        #[cfg(feature = "prof")]
+        for t in model::T.iter() {
+            t.store(0, core::sync::atomic::Ordering::Relaxed);
+        }
         let (mut written, mut ended, mut bytes) = (0, false, Vec::new());
         while written < most && self.s.n_past + 1 < self.s.n_ctx {
             let next = model::sample(&self.s.logits, temperature, top_p, &mut self.rng);
@@ -94,6 +98,20 @@ impl Machine<'_> {
             }
         }
         smp::idle();
+        #[cfg(feature = "prof")]
+        {
+            let per = arch::ticks_per_second() as f64 / 1e3 * written.max(1) as f64;
+            for (name, t) in model::T_NAMES.iter().zip(model::T.iter()) {
+                println!("   {:14} {:6.3} ms a token", name, t.load(core::sync::atomic::Ordering::Relaxed) as f64 / per);
+            }
+            println!("   {:14} {:6.3} ms a token, all", "", (arch::seconds() - t1) * 1e3 / written.max(1) as f64);
+            let ms = |c: u64| c as f64 / per;
+            let ld = |a: &core::sync::atomic::AtomicU64| a.swap(0, core::sync::atomic::Ordering::Relaxed);
+            println!("   given out {} times a token; the giver worked {:.3} ms a token and then waited {:.3} for the others", ld(&smp::RUNS[0]) / written.max(1) as u64, ms(ld(&smp::RUNS[1])), ms(ld(&smp::RUNS[2])));
+            for i in 0..smp::count() {
+                println!("   processor {}: {} pieces a token, {:.3} ms a token", i, ld(&smp::TOOK[i].0[0]) / written.max(1) as u64, ms(ld(&smp::TOOK[i].0[1])));
+            }
+        }
         Ok(Cost { asked: ids.len(), read: ids.len() - same, read_s: t1 - t0, written, written_s: arch::seconds() - t1, ended })
     }
 }
@@ -152,11 +170,12 @@ pub extern "C" fn kmain() -> ! {
         }
     };
     let tk = tok::Tokenizer::load(&g).unwrap_or_else(|e| panic!("{}", e));
-    let mut m = model::Model::load(&g).unwrap_or_else(|e| panic!("{}", e));
-    m.par = &smp::Cores;
+    // before the model is loaded: its rows are laid out for the instruction
     if arch::has_dotprod() {
         model::DOTPROD.store(true, core::sync::atomic::Ordering::Relaxed);
     }
+    let mut m = model::Model::load(&g).unwrap_or_else(|e| panic!("{}", e));
+    m.par = &smp::Cores;
     gic::init();
     uart::wake_on_keys();
     smp::start();

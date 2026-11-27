@@ -9,3 +9,6 @@ path = "src/main.rs"
 
 [dependencies]
 kinfer-core = { path = "../infer" }
+
+[features]
+prof = ["kinfer-core/prof"]

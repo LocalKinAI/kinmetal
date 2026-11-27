@@ -4,7 +4,7 @@
 cd "$(dirname "$0")" || exit 1
 export PATH="/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"
 LIMIT="${1:-120}"; MODEL="${2:-models/SmolLM2-135M-Instruct-Q8_0.gguf}"
-cargo build -q -p kinfer-bare --target aarch64-unknown-none --release || exit 1
+cargo build -q -p kinfer-bare --target aarch64-unknown-none --release ${FEATURES:+--features $FEATURES} || exit 1
 K=target/aarch64-unknown-none/release/kinfer-bare
 # stopped after LIMIT seconds if it is still this emulator (it takes this script's own process number)
 ( sleep "$LIMIT"; ps -p $$ -o comm= | grep -q qemu && kill -9 $$ ) > /dev/null 2>&1 < /dev/null &
