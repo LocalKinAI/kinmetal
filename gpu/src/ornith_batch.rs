@@ -7,6 +7,10 @@ use metal::*;
 /// Tokens to a batch at most (the working buffers are made for this many).
 pub const BATCH: usize = 2048;
 
+/// A head's scores of a batch have room for BATCH tokens of a conversation this long; of a longer one, for
+/// fewer tokens (see `Ornith::batch_most`).
+pub const SCORES: usize = 16384;
+
 /// Tokens to a batch as the callers cut a question up (KGPU_NB, for trying sizes; never more than BATCH).
 pub fn batch_max() -> usize {
     std::env::var("KGPU_NB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(BATCH, |n| n.clamp(1, BATCH))
@@ -619,6 +623,98 @@ MVR(mvr4, 4)
 MVR(mvr6, 6)
 MVR(mvr8, 8)
 
+// Attention for a token (or a few) with more than 2,048 tokens before it, where `attend_b` stops (its scores stand
+// in a group's own memory, and one group looks at every key): four orders that every core has a part of.
+// `attl_score`: a thread a key, for the eight heads that share it (the key read once): the scores, as
+// `attend_b` works them out, left at `sc` (a stretch of `ys` a head of a token).
+kernel void attl_score(constant Bp &p [[buffer(0)]], const device float4 *qr [[buffer(1)]], const device float4 *keys [[buffer(2)]],
+                       device float *sc [[buffer(3)]], const device uint *ri [[buffer(4)]], uint2 g [[thread_position_in_grid]]) {
+    uint t = g.x, r = g.y / p.n_kv, kvh = g.y % p.n_kv, hd = p.hd;
+    if (r >= p.nt) return;
+    bool own = (p.flags & 8) != 0;
+    uint n = (own ? ri[2 * r + 1] : p.pos0 + r) + 1;
+    if (t >= n) return;
+    uint kb = p.lbase + (own ? ri[2 * r] * p.kslot : 0) + kvh * p.n_ctx * hd;
+    uint k4 = (kb + t * hd) / 4, q4 = (r * p.n_head * hd + kvh * p.group * hd) / 4;
+    float4 a[8];
+    for (uint e = 0; e < 8; e++) a[e] = float4(0.0f);
+    for (uint j = 0; j < hd / 4; j++) {
+        float4 k = keys[k4 + j];
+        for (uint e = 0; e < 8; e++) a[e] += qr[q4 + e * (hd / 4) + j] * k;
+    }
+    for (uint e = 0; e < 8; e++) sc[(r * p.n_head + kvh * p.group + e) * p.ys + t] = (a[e].x + a[e].y + a[e].z + a[e].w) * p.scale;
+}
+
+// `attl_soft`: a head's scores of a token made shares short of their sum (a group of 1,024 threads a head of a
+// token); one over the sum is left in `inv`.
+kernel void attl_soft(constant Bp &p [[buffer(0)]], device float *sc [[buffer(1)]], device float *inv [[buffer(2)]],
+                      const device uint *ri [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]],
+                      uint i [[thread_index_in_threadgroup]], ushort ti [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float part[32];
+    uint r = tg.x / p.n_head;
+    bool own = (p.flags & 8) != 0;
+    uint n = (own ? ri[2 * r + 1] : p.pos0 + r) + 1;
+    device float *s = sc + tg.x * p.ys;
+    float m = -INFINITY;
+    for (uint t = i; t < n; t += 1024) m = max(m, s[t]);
+    m = simd_max(m);
+    if (ti == 0) part[sg] = m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    m = part[0];
+    for (uint k = 1; k < 32; k++) m = max(m, part[k]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sum = 0.0f;
+    for (uint t = i; t < n; t += 1024) { float e = exp(s[t] - m); s[t] = e; sum += e; }
+    sum = simd_sum(sum);
+    if (ti == 0) part[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (i == 0) {
+        sum = 0.0f;
+        for (uint k = 0; k < 32; k++) sum += part[k];
+        inv[tg.x] = 1.0f / sum;
+    }
+}
+
+// `attl_mix`: the values by their shares, 256 tokens to a pair of groups (each 32 of a value's 64 fours; a
+// thread with every 32nd token of the 256, for the eight heads that share the value): a sum for each 256.
+kernel void attl_mix(constant Bp &p [[buffer(0)]], const device float *sc [[buffer(1)]], const device float4 *vals [[buffer(2)]],
+                     device float4 *ap [[buffer(3)]], const device uint *ri [[buffer(4)]], uint3 tg [[threadgroup_position_in_grid]],
+                     ushort ti [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    uint chunk = tg.x / 2, j4 = (tg.x % 2) * 32 + sg, r = tg.y / p.n_kv, kvh = tg.y % p.n_kv, hd = p.hd;
+    bool own = (p.flags & 8) != 0;
+    uint n = (own ? ri[2 * r + 1] : p.pos0 + r) + 1;
+    if (chunk * 256 >= n) return;
+    uint kb = p.lbase + (own ? ri[2 * r] * p.kslot : 0) + kvh * p.n_ctx * hd;
+    uint h0 = r * p.n_head + kvh * p.group;
+    float4 acc[8];
+    for (uint e = 0; e < 8; e++) acc[e] = float4(0.0f);
+    for (uint k = 0; k < 8; k++) {
+        uint t = chunk * 256 + ti + 32 * k;
+        if (t >= n) break;
+        float4 v = vals[(kb + t * hd) / 4 + j4];
+        for (uint e = 0; e < 8; e++) acc[e] += sc[(h0 + e) * p.ys + t] * v;
+    }
+    for (uint e = 0; e < 8; e++) {
+        float4 s = float4(simd_sum(acc[e].x), simd_sum(acc[e].y), simd_sum(acc[e].z), simd_sum(acc[e].w));
+        if (ti == 0) ap[((chunk * p.nt * p.n_head) + h0 + e) * (hd / 4) + j4] = s;
+    }
+}
+
+// `attl_sum`: the sums of the 256s added, by one over the shares' sum, times sigmoid of the head's gate: what
+// `attend_b` leaves.
+kernel void attl_sum(constant Bp &p [[buffer(0)]], const device float4 *ap [[buffer(1)]], const device float *inv [[buffer(2)]],
+                     const device float4 *qg [[buffer(3)]], device float4 *out [[buffer(4)]], const device uint *ri [[buffer(5)]],
+                     uint2 g [[thread_position_in_grid]]) {
+    uint j4 = g.x, hd = p.hd, r = g.y / p.n_head, h = g.y % p.n_head;
+    if (j4 >= hd / 4 || r >= p.nt) return;
+    bool own = (p.flags & 8) != 0;
+    uint n = (own ? ri[2 * r + 1] : p.pos0 + r) + 1, chunks = (n + 255) / 256;
+    float4 o = float4(0.0f);
+    for (uint c = 0; c < chunks; c++) o += ap[(c * p.nt * p.n_head + g.y) * (hd / 4) + j4];
+    float4 gate = qg[(r * p.n_head * 2 * hd + h * 2 * hd + hd) / 4 + j4];
+    out[(r * p.n_head * hd + h * hd) / 4 + j4] = o * inv[g.y] * (1.0f / (1.0f + exp(-gate)));
+}
+
 // what the last layer left at each conversation's token (the rows of h), copied to the conversation's own row for
 // its position: `rows` floats before a conversation's first row, `cols` rows to a conversation
 kernel void hkeep_b(constant Bp &p [[buffer(0)]], const device float *h [[buffer(1)]], device float *hid [[buffer(2)]],
@@ -1214,7 +1310,7 @@ kernel void down_b(constant Bp &p [[buffer(0)]], const device uchar *DE [[buffer
 }
 "#;
 
-pub const KERNELS: [&str; 43] = ["hkeep_b", "dprep_b", "dab_b", "delta_p", "half_b", "gather_h", "silu_mul_xh", "silu_mul_sh", "count_b", "runs_b", "fill_b", "gather_b", "silu_mul_x", "silu_mul_s", "slotsum_x", "nop_b", "delta_r", "norm_r", "mvr1", "mvr2", "mvr3", "mvr4", "mvr6", "mvr8", "attsm_b", "attgate_b", "tiles_b", "gemm", "clear_b", "group_b", "silu_mul_b", "slotsum_b", "embed_b", "norm_b", "conv_b", "keep_b", "normgate_b", "aprep_b", "attend_b", "shgate_b", "route2_b", "gateup_b", "down_b"];
+pub const KERNELS: [&str; 47] = ["attl_score", "attl_soft", "attl_mix", "attl_sum", "hkeep_b", "dprep_b", "dab_b", "delta_p", "half_b", "gather_h", "silu_mul_xh", "silu_mul_sh", "count_b", "runs_b", "fill_b", "gather_b", "silu_mul_x", "silu_mul_s", "slotsum_x", "nop_b", "delta_r", "norm_r", "mvr1", "mvr2", "mvr3", "mvr4", "mvr6", "mvr8", "attsm_b", "attgate_b", "tiles_b", "gemm", "clear_b", "group_b", "silu_mul_b", "slotsum_b", "embed_b", "norm_b", "conv_b", "keep_b", "normgate_b", "aprep_b", "attend_b", "shgate_b", "route2_b", "gateup_b", "down_b"];
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -1267,6 +1363,9 @@ struct Bp {
 
 /// The working buffers of a batch: a stretch a token in each.
 pub struct Bufs {
+    /// long attention: the values by their shares summed 256 tokens at a time, and one over each head's sum of shares
+    ap: Buffer,
+    ainv: Buffer,
     /// the head's way in for a batch: a token's vector and the hidden state before it, side by side
     ehb: Buffer,
     x: Buffer,
@@ -1338,7 +1437,7 @@ fn size(w: u64, h: u64) -> MTLSize {
 impl Bufs {
     /// Every one of them (to be kept ready for the graphics processor).
     pub fn all(&self) -> Vec<&Buffer> {
-        vec![&self.ehb, &self.x, &self.h, &self.raw, &self.conv, &self.z, &self.ab, &self.o, &self.y, &self.qg, &self.kv, &self.qr, &self.mixed, &self.sc, &self.rt, &self.sel, &self.sw, &self.act, &self.g, &self.u, &self.dout, &self.cnt, &self.list, &self.table, &self.base, &self.fill, &self.runs, &self.cover, &self.ent, &self.pos, &self.hx, &self.gx, &self.ux, &self.actx, &self.doutx, &self.hh, &self.yh, &self.mixedh, &self.acth, &self.hxh, &self.actxh, &self.turn, &self.ri, &self.logits]
+        vec![&self.ehb, &self.ap, &self.ainv, &self.x, &self.h, &self.raw, &self.conv, &self.z, &self.ab, &self.o, &self.y, &self.qg, &self.kv, &self.qr, &self.mixed, &self.sc, &self.rt, &self.sel, &self.sw, &self.act, &self.g, &self.u, &self.dout, &self.cnt, &self.list, &self.table, &self.base, &self.fill, &self.runs, &self.cover, &self.ent, &self.pos, &self.hx, &self.gx, &self.ux, &self.actx, &self.doutx, &self.hh, &self.yh, &self.mixedh, &self.acth, &self.hxh, &self.actxh, &self.turn, &self.ri, &self.logits]
     }
 
     pub fn new(dev: &Device, o: &crate::ornith::Cfg, n_ctx: usize) -> Bufs {
@@ -1369,7 +1468,11 @@ impl Bufs {
             kv: room(2 * o.n_kv * o.hd),
             qr: room(o.n_head * o.hd),
             mixed: room(o.n_head * o.hd),
-            sc: room(n_ctx * o.n_head),
+            // (a head's scores for a batch: a stretch of the conversation's length a token, for as many tokens
+            // as `batch_most` lets a batch have)
+            sc: room(n_ctx.min(SCORES) * o.n_head),
+            ap: dev.new_buffer((n_ctx.div_ceil(256) * 64 * o.n_head * o.hd * 4) as u64 + 64, shared),
+            ainv: dev.new_buffer((64 * o.n_head * 4) as u64 + 64, shared),
             rt: room(RT),
             sel: room(16),
             sw: room(16),
@@ -1409,6 +1512,53 @@ impl Bufs {
 const RT: usize = 260;
 
 impl Ornith {
+    /// Tokens a batch may have at the most: BATCH, or fewer where the conversation's room is so long that
+    /// BATCH tokens' scores would not fit their buffer.
+    pub fn batch_most(&self, pos0: usize) -> usize {
+        // a head's scores of a batch: for every token a stretch as long as the tokens seen by the batch's end
+        let (room, mut n) = (BATCH * self.n_ctx.min(SCORES), batch_max().min(self.n_ctx - pos0));
+        while n > 64 && n * (pos0 + n).next_multiple_of(64) > room {
+            n -= 64;
+        }
+        n
+    }
+
+    /// From how many tokens to look at on a token's attention is worked out by the orders for long
+    /// conversations (KGPU_ATT_LONG; the older order cannot beyond 2,048).
+    pub(crate) fn long_from(&self) -> usize {
+        static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *N.get_or_init(|| std::env::var("KGPU_ATT_LONG").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(2048))
+    }
+
+    /// Attention for `at.nt` tokens of which one has `most` or more tokens to look at (more than `attend_b`
+    /// can): `qr`, `mixed`, `qg` as `attend_b` has them. `walls`: the orders are written where orders are
+    /// worked on together, so each waits for the one before.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attend_long(&self, enc: &ComputeCommandEncoderRef, at: &Bp, most: usize, qr: &Buffer, mixed: &Buffer, qg: &Buffer, walls: bool) {
+        let (c, w) = (&self.c, &self.batch);
+        assert!(c.n_head / c.n_kv == 8 && c.hd == 256 && at.nt as usize <= 64 && most <= self.n_ctx);
+        let wall = |enc: &ComputeCommandEncoderRef| if walls { crate::ornith_gpu::wall(enc) };
+        let (rows, p) = (at.nt as u64, Bp { ys: self.n_ctx as u32, ..*at });
+        self.bset(enc, "attl_score", &p, &[(1, qr), (2, &self.keys), (3, &w.sc), (4, &w.ri)]);
+        enc.dispatch_threads(size((most as u64).next_multiple_of(64), rows * c.n_kv as u64), size(64, 1));
+        wall(enc);
+        self.bset(enc, "attl_soft", &p, &[(1, &w.sc), (2, &w.ainv), (3, &w.ri)]);
+        enc.dispatch_thread_groups(size(rows * c.n_head as u64, 1), size(1024, 1));
+        wall(enc);
+        self.bset(enc, "attl_mix", &p, &[(1, &w.sc), (2, &self.vals), (3, &w.ap), (4, &w.ri)]);
+        enc.dispatch_thread_groups(size(most.div_ceil(256) as u64 * 2, rows * c.n_kv as u64), size(1024, 1));
+        wall(enc);
+        self.bset(enc, "attl_sum", &p, &[(1, &w.ap), (2, &w.ainv), (3, qg), (4, mixed), (5, &w.ri)]);
+        enc.dispatch_threads(size(c.hd as u64 / 4, rows * c.n_head as u64), size(64, 1));
+    }
+
+    /// `attend_long` for the one token of conversation `slot` at position `pos` that the one-token path is
+    /// taking in (`lbase`: where the layer's keys begin for the conversation).
+    pub(crate) fn attend_long_one(&self, enc: &ComputeCommandEncoderRef, lbase: u32, pos: usize) {
+        let at = Bp { lbase, ..self.bp(pos, 1) };
+        self.attend_long(enc, &at, pos + 1, &self.qr, &self.mixed, &self.qg, false);
+    }
+
     fn bp(&self, pos0: usize, nt: usize) -> Bp {
         let c = &self.c;
         Bp {
@@ -1837,25 +1987,31 @@ impl Ornith {
                     // Every head has its own stretch of the scores (BATCH tokens' worth), so the heads' orders
                     // do not wait for each other.
                     let seen = (pos0 + nt).next_multiple_of(32);
-                    let per = BATCH * self.n_ctx;
-                    assert!(c.n_head * per <= u32::MAX as usize);
+                    let per = BATCH * self.n_ctx.min(SCORES);
+                    // (a token's stretch of a head's scores is as long as the tokens the batch sees)
+                    let stride = seen.next_multiple_of(64);
+                    assert!(c.n_head * per <= u32::MAX as usize && nt * stride <= per, "a batch of more tokens than `batch_most`");
                     let kv = |h: usize| at.lbase + ((h / (c.n_head / c.n_kv)) * self.n_ctx * c.hd) as u32;
                     for h in 0..c.n_head {
-                        let p = Bp { ty: 2, rows: seen as u32, cols: c.hd as u32, wbase: kv(h), xs: hs as u32, xoff: (h * c.hd) as u32, ys: self.n_ctx as u32, yoff: (h * per) as u32, ..b };
+                        let p = Bp { ty: 2, rows: seen as u32, cols: c.hd as u32, wbase: kv(h), xs: hs as u32, xoff: (h * c.hd) as u32, ys: stride as u32, yoff: (h * per) as u32, ..b };
                         self.gemm_go(enc, &p, &self.keys, &self.keys, &w.qr, &w.sc, 1);
                         enc = if h + 1 < c.n_head { seg.join("attention's products") } else { seg.mark("attention's products") };
                     }
-                    self.bset(enc, "attsm_b", &Bp { xs: self.n_ctx as u32, ys: per as u32, cols: seen as u32, ..b }, &[(1, &w.sc)]);
+                    self.bset(enc, "attsm_b", &Bp { xs: stride as u32, ys: per as u32, cols: seen as u32, ..b }, &[(1, &w.sc)]);
                     enc.dispatch_thread_groups(size(ntu, c.n_head as u64), size(1024, 1));
                     enc = seg.mark("attsm_b");
                     for h in 0..c.n_head {
-                        let p = Bp { ty: 3, rows: c.hd as u32, cols: seen as u32, wbase: kv(h), padz: c.hd as u32, xs: self.n_ctx as u32, xoff: (h * per) as u32, ys: hs as u32, yoff: (h * c.hd) as u32, ..b };
+                        let p = Bp { ty: 3, rows: c.hd as u32, cols: seen as u32, wbase: kv(h), padz: c.hd as u32, xs: stride as u32, xoff: (h * per) as u32, ys: hs as u32, yoff: (h * c.hd) as u32, ..b };
                         self.gemm_go(enc, &p, &self.vals, &self.vals, &w.sc, &w.mixed, 1);
                         enc = if h + 1 < c.n_head { seg.join("attention's products") } else { seg.mark("attention's products") };
                     }
                     self.bset(enc, "attgate_b", &b, &[(1, &w.mixed), (2, &w.qg)]);
                     enc.dispatch_threads(size(hs as u64, ntu), size(64, 1));
                     enc = seg.mark("attgate_b");
+                } else if rows.map_or(pos0 + nt, |r| r.iter().map(|x| x.1 + 1).max().unwrap()) > self.long_from() {
+                    let most = rows.map_or(pos0 + nt, |r| r.iter().map(|x| x.1 + 1).max().unwrap());
+                    self.attend_long(enc, &at, most, &w.qr, &w.mixed, &w.qg, true);
+                    enc = seg.mark("attend_b");
                 } else {
                     self.bset(enc, "attend_b", &at, &[(1, &w.qr), (2, &self.keys), (3, &self.vals), (4, &w.mixed), (5, &w.qg), (6, &w.ri)]);
                     enc.dispatch_thread_groups(size(c.n_head as u64, ntu), size(1024, 1));

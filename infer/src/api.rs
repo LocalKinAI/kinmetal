@@ -134,10 +134,11 @@ impl Ask {
     pub fn numbers(c: &Cost) -> String {
         let ns = |s: f64| (s * 1e9) as u64;
         format!(
-            "\"done\":true,\"done_reason\":\"{}\",\"total_duration\":{},\"load_duration\":0,\"prompt_eval_count\":{},\"prompt_eval_duration\":{},\"eval_count\":{},\"eval_duration\":{}",
+            "\"done\":true,\"done_reason\":\"{}\",\"total_duration\":{},\"load_duration\":0,\"prompt_eval_count\":{},\"prompt_eval_cached\":{},\"prompt_eval_duration\":{},\"eval_count\":{},\"eval_duration\":{}",
             if c.ended { "stop" } else { "length" },
             ns(c.read_s + c.written_s),
             c.asked,
+            c.asked - c.read.min(c.asked),
             ns(c.read_s),
             c.written,
             ns(c.written_s)

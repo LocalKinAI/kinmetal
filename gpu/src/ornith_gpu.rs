@@ -732,7 +732,7 @@ impl Ornith {
         // product): a conversation's room is a whole number of those, or the last ones would be written past it.
         let n_ctx = n_ctx.next_multiple_of(64);
         let c = Cfg::read(g);
-        assert!(c.k_dim == 128 && c.v_dim % 32 == 0 && c.v_dim <= 1024 && c.hd % 32 == 0 && 1024 % c.hd == 0 && c.n_exp == 256 && c.n_used <= 16 && c.d % 256 == 0 && c.ff_exp % 256 == 0 && c.d_conv == 4 && n_ctx <= 2048, "sizes this build cannot run");
+        assert!(c.k_dim == 128 && c.v_dim % 32 == 0 && c.v_dim <= 1024 && c.hd % 32 == 0 && 1024 % c.hd == 0 && c.n_exp == 256 && c.n_used <= 16 && c.d % 256 == 0 && c.ff_exp % 256 == 0 && c.d_conv == 4 && n_ctx <= 131072, "sizes this build cannot run");
         let dev = Device::system_default().expect("no graphics processor");
         let src = format!("#include <metal_simdgroup_matrix>\n{}\n{}", SRC, crate::ornith_batch::SRC);
         // With Metal 4's matrix products where the machine can build them (KGPU_TENSOR=0: without).
@@ -1045,7 +1045,10 @@ impl Ornith {
                 enc.set_bytes(7, (c.n_rot * 4) as u64, turn.as_ptr() as *const _);
                 enc.dispatch_thread_groups(size((c.n_head + c.n_kv) as u64), size(c.hd as u64));
             }
-            if on(5) {
+            if on(5) && pos >= self.long_from() {
+                // more tokens to look at than `attend` can: the orders that every core has a part of
+                self.attend_long_one(enc, at.lbase, pos);
+            } else if on(5) {
                 self.set(enc, "attend", &at, &[(1, &self.qr), (2, &self.keys), (3, &self.vals), (4, &self.mixed), (5, &self.qg)]);
                 enc.dispatch_thread_groups(size(c.n_head as u64), size(1024));
             }

@@ -5,7 +5,7 @@
 //! processor, and those being written take a token each in one step, every matrix read once for all of them.
 //! Text only, thinking off, at most 2,048 tokens a conversation. The requests are read with the same code
 //! kinfer-bare's kernel uses (kinfer_core::api).
-use crate::ornith_batch::{batch_max, TOGETHER};
+use crate::ornith_batch::TOGETHER;
 use crate::ornith_gpu::Ornith;
 use kinfer_core::api::{self, Cost};
 use kinfer_core::gguf::Gguf;
@@ -19,9 +19,19 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::time::Instant;
 
-const CONTEXT: usize = 2048;
+/// Tokens a conversation may have, the reply with them, unless KGPU_CTX says otherwise (the keys and values of
+/// attention take 45 KB a token of every seat: 1.5 GiB a seat at this length).
+const CONTEXT: usize = 32768;
 /// no token is written at or past this place
-const ROOM: usize = CONTEXT - 12;
+fn context() -> usize {
+    static C: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("KGPU_CTX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(CONTEXT).clamp(2048, 131072).next_multiple_of(64))
+}
+
+/// (a few places short of it: the graphics processor may write a few tokens on before the processor looks)
+fn room() -> usize {
+    context() - 12
+}
 /// tokens of a question read between two steps of the conversations being written
 const CHUNK: usize = 256;
 const NAME: &str = "ornith-1.5:35b";
@@ -180,8 +190,8 @@ impl Engine<'_> {
             let _ = job.out.send(Event::Failed("nothing to continue".into()));
             return None;
         }
-        if ids.len() + 16 > CONTEXT {
-            let _ = job.out.send(Event::Failed(format!("the conversation is {} tokens: this engine keeps {} at most", ids.len(), CONTEXT)));
+        if ids.len() + 16 > context() {
+            let _ = job.out.send(Event::Failed(format!("the conversation is {} tokens: this engine keeps {} at most", ids.len(), context())));
             return None;
         }
         // what a state layer has kept cannot be taken back: a seat serves only a request that goes on from
@@ -259,12 +269,19 @@ impl Engine<'_> {
             let s = &mut self.seats[i];
             let run = s.run.as_mut().unwrap();
             let last = run.ids.len() - 1;
-            let mut n = (last - run.at).min(if busy == 1 { batch_max() } else { CHUNK.min(batch_max()) });
+            let most = self.gpu.batch_most(run.at);
+            let mut n = (last - run.at).min(if busy == 1 { most } else { CHUNK.min(most) });
             // the reading stops where the system's turn ends, for a copy to be made there
             if let Some(told) = run.told.filter(|t| *t > run.at) {
                 n = n.min(told - run.at);
             }
             self.gpu.batch(i, run.at, run.at, n, false);
+            if self.guess && s.head_at == run.at {
+                // the head for guessing ahead reads the stretch too (a fortieth of the reading), so that the
+                // reply does not wait for it after its first word
+                self.gpu.head_batch(i, run.at, n);
+                s.head_at += n;
+            }
             s.seen.extend_from_slice(&run.ids[run.at..run.at + n]);
             run.at += n;
             if run.told == Some(run.at) {
@@ -283,7 +300,7 @@ impl Engine<'_> {
             1 => {
                 let (i, p) = rows[0];
                 let run = self.seats[i].run.as_ref().unwrap();
-                let k = 8.min(run.job.most - run.written.min(run.job.most)).min(ROOM.saturating_sub(p + 1));
+                let k = 8.min(run.job.most - run.written.min(run.job.most)).min(room().saturating_sub(p + 1));
                 let alone = busy == 1 && !waiting && run.begun && k >= 2;
                 if alone && self.guess && self.seats[i].guessing.wait == 0 {
                     self.pair(i);
@@ -328,7 +345,7 @@ impl Engine<'_> {
             return finish(s, false);
         }
         let on = say(run, &self.tk, nx);
-        if !on || run.written >= run.job.most || run.feed + 1 >= ROOM {
+        if !on || run.written >= run.job.most || run.feed + 1 >= room() {
             return finish(s, false);
         }
         self.gpu.toks(i)[run.feed + 1] = nx;
@@ -345,7 +362,12 @@ impl Engine<'_> {
         // one in a batch; that one, if it is the only one, goes with the guess)
         let at = self.seats[i].head_at;
         if at + 1 < p {
-            self.gpu.head_batch(i, at, p - at);
+            let mut from = at;
+            while from < p {
+                let n = (p - from).min(self.gpu.batch_most(from));
+                self.gpu.head_batch(i, from, n);
+                from += n;
+            }
         }
         self.gpu.guess_pair(i, p, false, at + 1 == p, self.seats[i].wide);
         self.seats[i].head_at = p + 1;
@@ -397,7 +419,7 @@ impl Engine<'_> {
             }
         }
         run.feed = p + k;
-        if !on || run.written >= run.job.most || run.feed + 1 >= ROOM {
+        if !on || run.written >= run.job.most || run.feed + 1 >= room() {
             finish(s, false);
         }
     }
@@ -457,8 +479,8 @@ fn answer(jobs: Sender<Job>, bytes: u64, s: &mut TcpStream) {
         let _ = s.write_all(format!("{}{}", head(status, kind, Some(body.len())), body).as_bytes());
     };
     match (method.as_str(), path.as_str()) {
-        ("GET", "/") | ("HEAD", "/") => plain(s, "200 OK", "text/plain; charset=utf-8", format!("kgpu is running: {} ({} MiB of weights on the graphics processor)\n", NAME, bytes >> 20)),
-        ("GET", "/api/version") => plain(s, "200 OK", json, format!("{{\"version\":\"{}-kgpu\"}}\n", env!("CARGO_PKG_VERSION"))),
+        ("GET", "/") | ("HEAD", "/") => plain(s, "200 OK", "text/plain; charset=utf-8", format!("kinmetal is running: {} ({} MiB of weights on the graphics processor)\n", NAME, bytes >> 20)),
+        ("GET", "/api/version") => plain(s, "200 OK", json, format!("{{\"version\":\"{}-kinmetal\"}}\n", env!("CARGO_PKG_VERSION"))),
         ("GET", "/api/tags") => plain(s, "200 OK", json, api::tags(NAME, bytes, &now())),
         ("GET", "/v1/models") => plain(s, "200 OK", json, api::models(NAME)),
         ("POST", "/api/chat") | ("POST", "/api/generate") | ("POST", "/v1/chat/completions") => {
@@ -469,6 +491,13 @@ fn answer(jobs: Sender<Job>, bytes: u64, s: &mut TcpStream) {
             };
             let asked = kinfer_core::json::parse(&body).unwrap_or(kinfer_core::json::Value::Null);
             let tools: Vec<kinfer_core::json::Value> = asked.get("tools").and_then(|t| t.arr()).map(|t| t.to_vec()).unwrap_or_default();
+            // "raw": the prompt is the conversation already written out as the model reads it (kinfer writes it,
+            // with its own handling of turns, thinking and functions): taken as it is, and the reply given as it
+            // is written
+            let raw = path == "/api/generate" && asked.get("raw").and_then(|r| r.bool()).unwrap_or(false);
+            if raw {
+                ask.prompt = asked.get("prompt").and_then(|p| p.str()).unwrap_or("").to_string();
+            }
             match asked.get("messages").and_then(|m| m.arr()) {
                 // a conversation: the family's turns, with the functions the request declares (crate::tools)
                 Some(messages) => match crate::tools::prompt(messages, &tools) {
@@ -476,6 +505,7 @@ fn answer(jobs: Sender<Job>, bytes: u64, s: &mut TcpStream) {
                     Err(err) => return plain(s, "400 Bad Request", json, format!("{{\"error\":{}}}\n", quoted(&err))),
                 },
                 // a bare prompt: every turn of the model's is written with its thinking before it; thinking is off: an empty one
+                None if raw => {}
                 None => ask.prompt = ask.prompt.replace("<|im_start|>assistant\n", "<|im_start|>assistant\n<think>\n\n</think>\n\n"),
             }
             let when = now();
@@ -528,7 +558,7 @@ fn answer(jobs: Sender<Job>, bytes: u64, s: &mut TcpStream) {
                     if !ask.stream {
                         let body = if openai {
                             format!(
-                                "{{\"id\":\"chatcmpl-kgpu\",\"object\":\"chat.completion\",\"created\":0,\"model\":{},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{said},\"tool_calls\":{list}}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n",
+                                "{{\"id\":\"chatcmpl-kinmetal\",\"object\":\"chat.completion\",\"created\":0,\"model\":{},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{said},\"tool_calls\":{list}}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n",
                                 quoted(NAME), cost.asked, cost.written, cost.asked + cost.written
                             )
                         } else {
@@ -539,7 +569,7 @@ fn answer(jobs: Sender<Job>, bytes: u64, s: &mut TcpStream) {
                     let _ = s.write_all(head("200 OK", ask.content_type(), None).as_bytes());
                     let piece = if openai {
                         format!(
-                            "data: {{\"id\":\"chatcmpl-kgpu\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":{said},\"tool_calls\":{list}}},\"finish_reason\":null}}]}}\n\ndata: {{\"id\":\"chatcmpl-kgpu\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n",
+                            "data: {{\"id\":\"chatcmpl-kinmetal\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":{said},\"tool_calls\":{list}}},\"finish_reason\":null}}]}}\n\ndata: {{\"id\":\"chatcmpl-kinmetal\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n",
                             quoted(NAME), quoted(NAME)
                         )
                     } else {
@@ -571,7 +601,7 @@ pub fn serve(path: &str, port: u16) {
     let g = Gguf::parse(file).expect("gguf");
     let tk = tok::Tokenizer::load(&g).expect("tokenizer");
     let seats = std::env::var("KGPU_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4).clamp(1, TOGETHER);
-    let gpu = Ornith::load(&g, CONTEXT, seats);
+    let gpu = Ornith::load(&g, context(), seats);
     let bytes = gpu.bytes as u64;
     // once through each way of working, so that the first request does not pay for what is made at first use
     for i in 0..seats {
@@ -579,8 +609,9 @@ pub fn serve(path: &str, port: u16) {
         gpu.toks(i)[1] = gpu.toks(i)[0];
     }
     let first = gpu.toks(0)[0];
-    gpu.toks(0)[..CONTEXT - 1].fill(first);
-    gpu.batch(0, 0, 0, CONTEXT - 16, false);
+    let warm = 2032.min(gpu.batch_most(0));
+    gpu.toks(0)[..warm + 1].fill(first);
+    gpu.batch(0, 0, 0, warm, false);
     gpu.run(|enc| gpu.token(enc, 0, 1, 1, true, true));
     if seats > 1 {
         gpu.step(&(0..seats).map(|i| (i, 0)).collect::<Vec<_>>());
@@ -592,6 +623,15 @@ pub fn serve(path: &str, port: u16) {
         gpu.reset(i);
     }
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) | 1;
+    if std::env::var("KINMETAL_STDIN").is_ok() {
+        // started by kinfer: it holds the other end of our standard input, and when that closes (kinfer has
+        // ended, however it ended) this process ends too
+        std::thread::spawn(|| {
+            let mut buf = [0u8; 64];
+            while matches!(std::io::stdin().read(&mut buf), Ok(n) if n > 0) {}
+            std::process::exit(0);
+        });
+    }
     let guess = gpu.guesses() && std::env::var("KGPU_GUESS").map_or(true, |v| v != "0");
     let mut e = Engine { gpu, tk, seats: (0..seats).map(|_| Seat::default()).collect(), count: 0, seed, guess };
     let listener = TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|err| panic!("port {port}: {err}"));
@@ -600,7 +640,7 @@ pub fn serve(path: &str, port: u16) {
         (true, false) => "questions read with 32-bit matrix products",
         _ => "questions read the older way",
     };
-    eprintln!("kgpu: {} ready after {:.1} s, {:.1} GiB of weights on the graphics processor, {} conversations at once, {}; listening on 127.0.0.1:{}", NAME, t.elapsed().as_secs_f64(), bytes as f64 / 1073741824.0, seats, reads, port);
+    eprintln!("kinmetal: {} ready after {:.1} s, {:.1} GiB of weights on the graphics processor, {} conversations at once, {}; listening on 127.0.0.1:{}", NAME, t.elapsed().as_secs_f64(), bytes as f64 / 1073741824.0, seats, reads, port);
     let (jobs, asked) = mpsc::channel::<Job>();
     std::thread::spawn(move || {
         for stream in listener.incoming() {

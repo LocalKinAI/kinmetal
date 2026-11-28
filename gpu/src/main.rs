@@ -650,7 +650,7 @@ fn ornith_check(path: &str, message: &str) {
     if std::env::var("KGPU_BATCH").map_or(false, |v| v != "0") {
         let mut at = 0;
         while at < last {
-            let n = (last - at).min(ornith_batch::batch_max());
+            let n = (last - at).min(gpu.batch_most(at));
             gpu.batch(0, at, at, n, false);
             at += n;
         }
@@ -748,7 +748,7 @@ fn ornith_write(path: &str, message: &str, n: usize) {
         // the question read in batches, its last token by itself (what follows it is wanted)
         let mut at = 0;
         while at < last {
-            let n = (last - at).min(ornith_batch::batch_max());
+            let n = (last - at).min(gpu.batch_most(at));
             gpu.batch(0, at, at, n, false);
             at += n;
         }
@@ -990,15 +990,23 @@ fn main() {
         let stop = |id: u32| Some(id) == tk.eos || tk.is_mark(id);
         let last = ids.len() - 1;
         let t0 = Instant::now();
-        if last > 0 {
-            gpu.batch(0, 0, 0, last, false);
+        let mut at = 0;
+        while at < last {
+            let n = (last - at).min(gpu.batch_most(at));
+            gpu.batch(0, at, at, n, false);
+            at += n;
         }
         gpu.run(|enc| gpu.token(enc, 0, last, last, true, false));
         let read_s = t0.elapsed().as_secs_f64();
         let t0 = Instant::now();
         if guessing {
             // the head reads the question too
-            gpu.head_batch(0, 0, ids.len());
+            let mut at = 0;
+            while at < ids.len() {
+                let n = (ids.len() - at).min(gpu.batch_most(at));
+                gpu.head_batch(0, at, n);
+                at += n;
+            }
         }
         let head_s = t0.elapsed().as_secs_f64();
         let mut pos = ids.len();
@@ -1060,7 +1068,7 @@ fn main() {
             let t = Instant::now();
             let mut at = 0;
             while at < last {
-                let n = (last - at).min(ornith_batch::batch_max());
+                let n = (last - at).min(gpu.batch_most(at));
                 gpu.batch(0, at, at, n, false);
                 at += n;
             }
@@ -1080,7 +1088,7 @@ fn main() {
         let mut sum: std::collections::BTreeMap<&str, (f64, usize)> = Default::default();
         let (mut at, last) = (0, ids.len() - 1);
         while at < last {
-            let n = (last - at).min(ornith_batch::batch_max());
+            let n = (last - at).min(gpu.batch_most(at));
             for (name, s) in gpu.batch(0, at, at, n, true) {
                 let e = sum.entry(name).or_default();
                 e.0 += s;
