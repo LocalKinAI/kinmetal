@@ -912,13 +912,20 @@ kernel void slotsum_b(constant Bp &p [[buffer(0)]], const device float *dout [[b
 
 // each token's row of the token matrix (4 bits), as floats
 kernel void embed_b(constant Bp &p [[buffer(0)]], const device uchar *W [[buffer(1)]], const device uint *tok [[buffer(2)]],
-                    device float *x [[buffer(3)]], const device uint *ri [[buffer(4)]], uint2 g [[thread_position_in_grid]]) {
+                    device float *x [[buffer(3)]], const device uint *ri [[buffer(4)]], const device float *pics [[buffer(5)]],
+                    uint2 g [[thread_position_in_grid]]) {
     uint i = g.x, t = g.y;
     if (i >= p.d || t >= p.nt) return;
     // (flag 8, here and below: every row of the batch is a token of a conversation of its own; ri says which
     // conversation and at which position)
     uint place = (p.flags & 8) ? ri[2 * t] * p.n_ctx + ri[2 * t + 1] : p.tok0 + t;
-    uint blk = tok[place] * (p.d / 256) * 144 + (i / 256) * 144, j = (i % 256) / 32, l = i % 32;
+    uint id = tok[place];
+    if (id & 0x80000000u) {
+        // a cell of a picture: its vector as the picture's reader gave it (the row of the conversation's pictures)
+        x[t * p.xs + i] = pics[(id & 0x7fffffffu) * p.d + i];
+        return;
+    }
+    uint blk = id * (p.d / 256) * 144 + (i / 256) * 144, j = (i % 256) / 32, l = i % 32;
     float sc, m;
     scale_min(W + blk + 4, j, sc, m);
     uint nib = (W[blk + 16 + (j / 2) * 32 + l] >> ((j & 1) * 4)) & 0xF;
@@ -1092,7 +1099,8 @@ kernel void normgate_b(constant Bp &p [[buffer(0)]], const device float *o [[buf
 }
 
 // before attention, a group of threads to a head of a token (see `aprep`); the turning by position is read from
-// a table made once (a token's cosines and sines)
+// the conversation's table (a place's cosines and sines: `Ornith::lay`; the buffer begins at the conversation's
+// rows unless every row of the batch is of a conversation of its own)
 kernel void aprep_b(constant Bp &p [[buffer(0)]], const device float *qg [[buffer(1)]], const device float *kv [[buffer(2)]],
                     const device float *F [[buffer(3)]], device float *qr [[buffer(4)]], device float *keys [[buffer(5)]],
                     device float *vals [[buffer(6)]], const device float *turn [[buffer(7)]], const device uint *ri [[buffer(8)]],
@@ -1117,7 +1125,8 @@ kernel void aprep_b(constant Bp &p [[buffer(0)]], const device float *qg [[buffe
         bool first = i < hf;
         uint pr = first ? i : i - hf, oi = first ? i + hf : i - hf;
         float b = v[oi] * s * F[nw + oi];
-        float cs = turn[pos * p.n_rot + 2 * pr], sn = turn[pos * p.n_rot + 2 * pr + 1];
+        uint row = (own ? ri[2 * t] * p.n_ctx + pos : pos) * p.n_rot;
+        float cs = turn[row + 2 * pr], sn = turn[row + 2 * pr + 1];
         a = first ? a * cs - b * sn : b * sn + a * cs;
     }
     if (isq) {
@@ -1419,8 +1428,11 @@ pub struct Bufs {
     acth: Buffer,
     hxh: Buffer,
     actxh: Buffer,
-    /// a position's cosines and sines, for every position kept
-    turn: Buffer,
+    /// a place's cosines and sines, for every place a conversation keeps, conversation after conversation (a
+    /// token's place is its position; a picture's cells have rows and columns: `Ornith::lay`)
+    pub(crate) turn: Buffer,
+    /// the same for a position, as every conversation's rows are at first
+    pub(crate) plain: Vec<f32>,
     /// when every row is a token of a conversation of its own: each row's conversation and position
     ri: Buffer,
     /// and what may follow each row's token
@@ -1440,7 +1452,7 @@ impl Bufs {
         vec![&self.ehb, &self.ap, &self.ainv, &self.x, &self.h, &self.raw, &self.conv, &self.z, &self.ab, &self.o, &self.y, &self.qg, &self.kv, &self.qr, &self.mixed, &self.sc, &self.rt, &self.sel, &self.sw, &self.act, &self.g, &self.u, &self.dout, &self.cnt, &self.list, &self.table, &self.base, &self.fill, &self.runs, &self.cover, &self.ent, &self.pos, &self.hx, &self.gx, &self.ux, &self.actx, &self.doutx, &self.hh, &self.yh, &self.mixedh, &self.acth, &self.hxh, &self.actxh, &self.turn, &self.ri, &self.logits]
     }
 
-    pub fn new(dev: &Device, o: &crate::ornith::Cfg, n_ctx: usize) -> Bufs {
+    pub fn new(dev: &Device, o: &crate::ornith::Cfg, n_ctx: usize, slots: usize) -> Bufs {
         let shared = MTLResourceOptions::StorageModeShared;
         let room = |per: usize| dev.new_buffer((BATCH * per * 4) as u64 + 64, shared);
         // the turning of each pair of numbers by the position, as llama.cpp builds it
@@ -1454,6 +1466,10 @@ impl Bufs {
                 theta *= theta_scale;
             }
         }
+        // every conversation begins with the table of positions; where one has pictures its rows are laid
+        // out again from these (`Ornith::lay`)
+        let plain = turn;
+        let turn: Vec<f32> = (0..slots).flat_map(|_| plain.iter().copied()).collect();
         Bufs {
             x: room(o.d),
             h: room(o.d),
@@ -1502,6 +1518,7 @@ impl Bufs {
             hxh: dev.new_buffer((BATCH * o.n_used * o.d * 2) as u64 + 64, shared),
             actxh: dev.new_buffer((BATCH * o.n_used * o.ff_exp * 2) as u64 + 64, shared),
             turn: dev.new_buffer_with_data(turn.as_ptr() as *const _, (turn.len() * 4) as u64, shared),
+            plain,
             ri: dev.new_buffer((BATCH * 2 * 4) as u64 + 64, shared),
             logits: dev.new_buffer((TOGETHER * o.n_vocab * 4) as u64 + 64, shared),
         }
@@ -1890,7 +1907,7 @@ impl Ornith {
         // a few tokens: each one's experts by themselves; many: the experts' matrices once for all who picked them
         let grouped = !own && std::env::var("KGPU_GROUPED").ok().and_then(|v| v.parse::<usize>().ok()).map_or(nt >= 64, |v| nt >= v);
         let ntu = nt as u64;
-        self.bset(enc, "embed_b", &Bp { tok0: (slot * self.n_ctx + tok0) as u32, xs: d as u32, ..b }, &[(1, &self.embd.buf), (2, &self.tok), (3, &w.x), (4, &w.ri)]);
+        self.bset(enc, "embed_b", &Bp { tok0: (slot * self.n_ctx + tok0) as u32, xs: d as u32, ..b }, &[(1, &self.embd.buf), (2, &self.tok), (3, &w.x), (4, &w.ri), (5, &self.pics[if own { 0 } else { slot }])]);
         enc.dispatch_threads(size(d as u64, ntu), size(64, 1));
         enc = seg.mark("embed_b");
         if head {
@@ -1978,6 +1995,9 @@ impl Ornith {
                 enc = seg.mark("products");
                 let at = Bp { lbase: (slot * self.ks + l.nth * c.n_kv * self.n_ctx * c.hd) as u32, f0: l.qn, f1: l.kn, ..b };
                 self.bset(enc, "aprep_b", &at, &[(1, &w.qg), (2, &w.kv), (3, &self.f), (4, &w.qr), (5, &self.keys), (6, &self.vals), (7, &w.turn), (8, &w.ri)]);
+                if !own {
+                    enc.set_buffer(7, Some(&w.turn), (slot * self.n_ctx * c.n_rot * 4) as u64);
+                }
                 enc.dispatch_thread_groups(size((c.n_head + c.n_kv) as u64, ntu), size(c.hd as u64, 1));
                 enc = seg.mark("aprep_b");
                 if grouped && std::env::var("KGPU_ATT").map_or(true, |v| v != "0") {

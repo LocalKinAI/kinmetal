@@ -39,6 +39,8 @@ const NAME: &str = "ornith-1.5:35b";
 /// A request, as the thread that holds its connection hands it to the one that holds the engine.
 struct Job {
     prompt: String,
+    /// the conversation in parts, when it has pictures: tokens and pictures, in order (the prompt is not read then)
+    parts: Vec<Part>,
     most: usize,
     temperature: f32,
     top_p: f32,
@@ -47,6 +49,17 @@ struct Job {
     /// set by the connection's thread when its client has gone
     gone: Arc<AtomicBool>,
 }
+
+/// A part of a conversation that has pictures.
+enum Part {
+    Tokens(Vec<u32>),
+    /// a picture as its reader gave it: a vector a cell, row after row of `across` cells; `key` tells one
+    /// picture from another (a conversation that begins with the same pictures is read from there on)
+    Picture { vectors: Vec<f32>, across: usize, key: u32 },
+}
+
+/// A cell of a picture among a conversation's tokens: the highest bit, and what tells it from every other cell.
+const PICTURE: u32 = 0x8000_0000;
 
 /// What comes back.
 enum Event {
@@ -95,6 +108,9 @@ struct Seat {
     guessing: Guessing,
     /// the conversation's words lie beyond the rows the head looks through for a guess (Chinese): it looks through all
     wide: bool,
+    /// the first cell of the conversation's first picture: from there on its cells' places are not their count
+    /// (`Ornith::lay`), and the head for guessing ahead, which reads tokens, is not asked
+    pictured: Option<usize>,
 }
 
 /// Whether a reply is being written with the head's guesses (two positions a go: see `Ornith::guess_pair`).
@@ -185,7 +201,52 @@ impl Engine<'_> {
         if self.seats.iter().all(|s| s.run.is_some()) {
             return Some(job);
         }
-        let ids = self.tk.encode(&job.prompt);
+        // the request's cells: a token is itself; a picture's cell is told from every other by the picture's key
+        // and its place in it. `feed` is what the graphics processor reads at a cell (a picture's cell: its row
+        // among the conversation's vectors), `places` where each cell is (see `Ornith::lay`), `vectors` the pictures'.
+        let d = self.gpu.c.d;
+        let (mut feed, mut places, mut vectors) = (Vec::new(), Vec::new(), Vec::<f32>::new());
+        let mut next = 0u32;
+        let mut first_picture = None;
+        if job.parts.iter().any(|p| matches!(p, Part::Picture { vectors, .. } if vectors.len() % d != 0)) {
+            let _ = job.out.send(Event::Failed(format!("a picture's vectors are not {d} numbers a cell")));
+            return None;
+        }
+        let ids: Vec<u32> = if job.parts.is_empty() {
+            self.tk.encode(&job.prompt)
+        } else {
+            let mut ids = Vec::new();
+            for part in &job.parts {
+                match part {
+                    Part::Tokens(t) => {
+                        for id in t {
+                            ids.push(*id & !PICTURE);
+                            feed.push(*id & !PICTURE);
+                            places.push([next; 3]);
+                            next += 1;
+                        }
+                    }
+                    Part::Picture { vectors: v, across, key } => {
+                        let (cells, row0) = (v.len() / d, vectors.len() / d);
+                        first_picture.get_or_insert(ids.len());
+                        for c in 0..cells {
+                            let mix = (key.wrapping_mul(0x9E37_79B9) ^ (c as u32).wrapping_mul(0x85EB_CA6B)).rotate_left(13).wrapping_mul(0xC2B2_AE35);
+                            ids.push(PICTURE | (mix >> 1));
+                            feed.push(PICTURE | (row0 + c) as u32);
+                            places.push([next, next + (c / across) as u32, next + (c % across) as u32]);
+                        }
+                        vectors.extend_from_slice(v);
+                        // (as llama.cpp counts: a picture moves the conversation on by its longer side)
+                        next += (*across).max(cells.div_ceil(*across)) as u32;
+                    }
+                }
+            }
+            ids
+        };
+        if ids.last().map_or(false, |id| id & PICTURE != 0) {
+            let _ = job.out.send(Event::Failed("a conversation cannot end with a picture".into()));
+            return None;
+        }
         if ids.is_empty() {
             let _ = job.out.send(Event::Failed("nothing to continue".into()));
             return None;
@@ -232,11 +293,31 @@ impl Engine<'_> {
                 (i, 0)
             }
         };
+        // the cells' places: laid out again from the first cell that was, or now is, somewhere other than its count
+        let was = self.seats[i].pictured;
+        if let Some(from) = was.into_iter().chain(first_picture).min() {
+            match first_picture {
+                Some(_) => self.gpu.lay(i, from, &places[from..], next),
+                None => self.gpu.lay(i, from, &[], from as u32),
+            }
+        }
+        if first_picture.is_some() {
+            self.gpu.show(i, &vectors);
+        }
         let s = &mut self.seats[i];
+        s.pictured = first_picture;
         (s.head_at, s.guessing) = (s.head_at.min(same), Guessing::default());
+        if first_picture.is_some() {
+            // the head reads tokens: a conversation with pictures is written without its guesses
+            s.guessing.wait = usize::MAX;
+        }
         // (the marks of the conversation's turns are the vocabulary's last rows: not counted)
         s.wide = ids.iter().filter(|t| (65536..248000).contains(*t)).count() * 10 > ids.len();
-        self.gpu.toks(i)[same..ids.len()].copy_from_slice(&ids[same..]);
+        if feed.is_empty() {
+            self.gpu.toks(i)[same..ids.len()].copy_from_slice(&ids[same..]);
+        } else {
+            self.gpu.toks(i)[same..ids.len()].copy_from_slice(&feed[same..]);
+        }
         // where the system's turn ends (the conversation begins with it): a place worth going back to, since
         // many requests begin with the same one
         let told = match (self.seats[i].marks[0], self.tk.id("<|im_end|>"), self.tk.encode("<|im_start|>system").len()) {
@@ -276,7 +357,7 @@ impl Engine<'_> {
                 n = n.min(told - run.at);
             }
             self.gpu.batch(i, run.at, run.at, n, false);
-            if self.guess && s.head_at == run.at {
+            if self.guess && s.head_at == run.at && s.pictured.is_none() {
                 // the head for guessing ahead reads the stretch too (a fortieth of the reading), so that the
                 // reply does not wait for it after its first word
                 self.gpu.head_batch(i, run.at, n);
@@ -302,6 +383,8 @@ impl Engine<'_> {
                 let run = self.seats[i].run.as_ref().unwrap();
                 let k = 8.min(run.job.most - run.written.min(run.job.most)).min(room().saturating_sub(p + 1));
                 let alone = busy == 1 && !waiting && run.begun && k >= 2;
+                // KGPU_TOP: a reply's first token is taken by the plain path, and what was likeliest there is said
+                let top = !run.begun && std::env::var("KGPU_TOP").is_ok();
                 if alone && self.guess && self.seats[i].guessing.wait == 0 {
                     self.pair(i);
                 } else if alone && run.job.temperature <= 0.0 {
@@ -312,6 +395,18 @@ impl Engine<'_> {
                     let w = &mut self.seats[i].guessing.wait;
                     *w = w.saturating_sub(1);
                     self.gpu.run(|enc| self.gpu.token(enc, i, p, p, true, false));
+                    if top {
+                        let lg = self.gpu.logits();
+                        let mx = lg.iter().fold(f32::MIN, |a, b| a.max(*b)) as f64;
+                        let sum: f64 = lg.iter().map(|v| (*v as f64 - mx).exp()).sum();
+                        let mut idx: Vec<usize> = (0..lg.len()).collect();
+                        idx.sort_by(|a, b| lg[*b].total_cmp(&lg[*a]));
+                        for t in &idx[..10] {
+                            let mut piece = Vec::new();
+                            self.tk.bytes(*t as u32, &mut piece);
+                            eprintln!("TOP {:6} {:.5} {:?}", t, (lg[*t] as f64 - mx).exp() / sum, String::from_utf8_lossy(&piece));
+                        }
+                    }
                     let run = self.seats[i].run.as_mut().unwrap();
                     let nx = model::sample(self.gpu.logits(), run.job.temperature, run.job.top_p, &mut run.rng);
                     self.took(i, nx);
@@ -498,6 +593,23 @@ fn answer(jobs: Sender<Job>, bytes: u64, s: &mut TcpStream) {
             if raw {
                 ask.prompt = asked.get("prompt").and_then(|p| p.str()).unwrap_or("").to_string();
             }
+            // "parts" (with "raw"): the conversation as tokens and pictures, in order. A picture comes as the
+            // file its reader's vectors were written to (32-bit floats, a cell after another, row after row),
+            // how many cells it has across, and a number that tells it from other pictures.
+            let mut parts = Vec::new();
+            for part in asked.get("parts").and_then(|p| p.arr()).filter(|_| raw).unwrap_or(&[]) {
+                if let Some(ids) = part.get("ids").and_then(|i| i.arr()) {
+                    parts.push(Part::Tokens(ids.iter().filter_map(|n| n.num()).map(|n| n as u32).collect()));
+                } else if let Some(pic) = part.get("picture") {
+                    let num = |k: &str| pic.get(k).and_then(|n| n.num()).unwrap_or(0.0);
+                    let bytes = match pic.get("file").and_then(|f| f.str()).map(std::fs::read) {
+                        Some(Ok(b)) if !b.is_empty() && b.len() % 4 == 0 => b,
+                        _ => return plain(s, "400 Bad Request", json, "{\"error\":\"a picture's vectors could not be read\"}\n".to_string()),
+                    };
+                    let vectors = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+                    parts.push(Part::Picture { vectors, across: (num("across") as usize).max(1), key: num("key") as u32 });
+                }
+            }
             match asked.get("messages").and_then(|m| m.arr()) {
                 // a conversation: the family's turns, with the functions the request declares (crate::tools)
                 Some(messages) => match crate::tools::prompt(messages, &tools) {
@@ -514,7 +626,7 @@ fn answer(jobs: Sender<Job>, bytes: u64, s: &mut TcpStream) {
             let (mut begun, mut said) = (false, Vec::new());
             let (out, back) = mpsc::channel();
             let gone = Arc::new(AtomicBool::new(false));
-            let job = Job { prompt: std::mem::take(&mut ask.prompt), most: ask.most, temperature: ask.temperature, top_p: ask.top_p, seed: ask.seed, out, gone: gone.clone() };
+            let job = Job { prompt: std::mem::take(&mut ask.prompt), parts, most: ask.most, temperature: ask.temperature, top_p: ask.top_p, seed: ask.seed, out, gone: gone.clone() };
             if jobs.send(job).is_err() {
                 return plain(s, "503 Service Unavailable", json, "{\"error\":\"the engine has stopped\"}\n".to_string());
             }

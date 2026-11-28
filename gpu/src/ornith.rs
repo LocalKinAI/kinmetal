@@ -18,6 +18,9 @@ pub struct Cfg {
     pub eps: f32,
     pub rope_base: f32,
     pub n_rot: usize,
+    /// of the pairs of numbers a position turns, how many go by time, by row and by column (a picture's cell has
+    /// a row and a column of its own; a token's three are its one position)
+    pub sections: [usize; 4],
     pub n_exp: usize,
     pub n_used: usize,
     pub ff_exp: usize,
@@ -48,6 +51,7 @@ impl Cfg {
             eps: g.float("qwen35moe.attention.layer_norm_rms_epsilon").unwrap_or(1e-6) as f32,
             rope_base: g.float("qwen35moe.rope.freq_base").unwrap_or(1e7) as f32,
             n_rot: must("rope.dimension_count"),
+            sections: g.get("qwen35moe.rope.dimension_sections").and_then(|v| v.i32s()).filter(|s| s.len() == 4).map_or([usize::MAX, 0, 0, 0], |s| [s[0] as usize, s[1] as usize, s[2] as usize, s[3] as usize]),
             n_exp: must("expert_count"),
             n_used: must("expert_used_count"),
             ff_exp: must("expert_feed_forward_length"),
@@ -60,6 +64,19 @@ impl Cfg {
             interval: u("full_attention_interval").unwrap_or(4),
             n_vocab: g.tensor("token_embd.weight").expect("no token matrix").dims[1],
         }
+    }
+
+    /// Which of a place's numbers pair `i` of a head turns by, as llama.cpp has it: time, row or column in turn
+    /// (0, 1, 2), as far as the file's sections give each of them pairs; None: by none (no turning).
+    pub fn turns_by(&self, i: usize) -> Option<usize> {
+        let s = self.sections;
+        if s[0] == usize::MAX {
+            return Some(0);
+        }
+        let pairs = (s[0] + s[1] + s[2] + s[3]).clamp(1, self.n_rot / 2);
+        let sector = i % pairs;
+        let k = sector % 3;
+        (sector < 3 * s[k]).then_some(k)
     }
 
     /// Whether layer `il` keeps a state (else it is attention).

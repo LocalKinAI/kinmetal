@@ -104,9 +104,15 @@ static inline uint row_bytes(uint ty, uint nsb) { return nsb * (ty == 0 ? 144 : 
 
 // the token's row of the token matrix (4 bits), as floats
 kernel void embed(constant R &p [[buffer(0)]], const device uchar *W [[buffer(1)]], const device uint *tok [[buffer(2)]],
-                  device float *x [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+                  device float *x [[buffer(3)]], const device float *pics [[buffer(4)]], uint i [[thread_position_in_grid]]) {
     if (i >= p.d) return;
-    uint blk = tok[p.tok] * p.nsb * 144 + (i / 256) * 144, j = (i % 256) / 32, l = i % 32;
+    uint id = tok[p.tok];
+    if (id & 0x80000000u) {
+        // a cell of a picture: its vector as the picture's reader gave it
+        x[i] = pics[(id & 0x7fffffffu) * p.d + i];
+        return;
+    }
+    uint blk = id * p.nsb * 144 + (i / 256) * 144, j = (i % 256) / 32, l = i % 32;
     float sc, m;
     scale_min(W + blk + 4, j, sc, m);
     uint nib = (W[blk + 16 + (j / 2) * 32 + l] >> ((j & 1) * 4)) & 0xF;
@@ -634,6 +640,11 @@ pub struct Ornith {
     pub(crate) ks: usize,
     /// working room for reading many tokens in one go
     pub(crate) batch: crate::ornith_batch::Bufs,
+    /// the vectors of a conversation's pictures as their reader gave them, a row a cell (a cell's entry among
+    /// the tokens is its row here, with the highest bit set)
+    pub(crate) pics: Vec<Buffer>,
+    /// the conversation's cells are not all where their count says (it has pictures): see `lay`
+    pub(crate) laid: Vec<bool>,
 }
 
 fn size(n: u64) -> MTLSize {
@@ -881,7 +892,9 @@ impl Ornith {
             hs: n_state * 3 * c.conv_dim(),
             ss: n_state * c.v_heads * c.v_dim * c.k_dim,
             ks: n_attn * c.n_kv * n_ctx * c.hd,
-            batch: crate::ornith_batch::Bufs::new(&dev, &c, n_ctx),
+            batch: crate::ornith_batch::Bufs::new(&dev, &c, n_ctx, slots),
+            pics: (0..slots).map(|_| dev.new_buffer((c.d * 4) as u64, shared)).collect(),
+            laid: vec![false; slots],
             sgs: env("KGPU_ROWS", 2),
             out_rps: env("KGPU_OUT_RPS", 4),
             rps: [env("KGPU_RPS_IN", 1), env("KGPU_RPS_GU", 1), env("KGPU_RPS_DOWN", 1), env("KGPU_RPS_OUT", 1)],
@@ -1042,7 +1055,12 @@ impl Ornith {
             let at = R { lbase: (slot * self.ks + l.nth * c.n_kv * self.n_ctx * c.hd) as u32, f0: l.qn, f1: l.kn, ..b };
             if on(4) {
                 self.set(enc, "aprep", &at, &[(1, &self.qg), (2, &self.kv), (3, &self.f), (4, &self.qr), (5, &self.keys), (6, &self.vals)]);
-                enc.set_bytes(7, (c.n_rot * 4) as u64, turn.as_ptr() as *const _);
+                if self.laid[slot] {
+                    // a conversation with pictures: the turning is its own row for the place (`lay`)
+                    enc.set_buffer(7, Some(&self.batch.turn), ((slot * self.n_ctx + pos) * c.n_rot * 4) as u64);
+                } else {
+                    enc.set_bytes(7, (c.n_rot * 4) as u64, turn.as_ptr() as *const _);
+                }
                 enc.dispatch_thread_groups(size((c.n_head + c.n_kv) as u64), size(c.hd as u64));
             }
             if on(5) && pos >= self.long_from() {
@@ -1079,7 +1097,7 @@ impl Ornith {
 
     pub fn embed(&self, enc: &ComputeCommandEncoderRef, slot: usize, pos: usize, tok: usize) {
         let p = R { tok: (slot * self.n_ctx + tok) as u32, nsb: (self.c.d / 256) as u32, ..self.base(pos) };
-        self.set(enc, "embed", &p, &[(1, &self.embd.buf), (2, &self.tok), (3, &self.x)]);
+        self.set(enc, "embed", &p, &[(1, &self.embd.buf), (2, &self.tok), (3, &self.x), (4, &self.pics[slot])]);
         enc.dispatch_threads(size(self.c.d as u64), size(64));
     }
 
@@ -1275,6 +1293,42 @@ impl Ornith {
             cb.wait_until_completed();
             assert!(cb.status() == MTLCommandBufferStatus::Completed, "the graphics processor did not finish its orders");
         });
+    }
+
+    /// The conversation's pictures: their cells' vectors, one after another (`d` floats a cell).
+    pub fn show(&mut self, slot: usize, vectors: &[f32]) {
+        assert!(slot < self.slots && !vectors.is_empty() && vectors.len() % self.c.d == 0);
+        self.pics[slot] = self.queue.device().new_buffer_with_data(vectors.as_ptr() as *const _, (vectors.len() * 4) as u64, MTLResourceOptions::StorageModeShared);
+    }
+
+    /// The places of a conversation's cells from cell `from` on: each of `cells` where it is (a token: its
+    /// position three times; a picture's cell: the picture's position, its row, its column), and every cell after
+    /// them a position further than the one before, beginning with `next`. With no cells and `next` = `from`
+    /// the conversation's cells are where their count says again. The turning of a pair of numbers by a place is
+    /// the table's for the position the pair turns by (`Cfg::turns_by`): nothing is worked out anew.
+    pub fn lay(&mut self, slot: usize, from: usize, cells: &[[u32; 3]], next: u32) {
+        assert!(slot < self.slots && from + cells.len() <= self.n_ctx);
+        let (nr, n_ctx) = (self.c.n_rot, self.n_ctx);
+        let by: Vec<Option<usize>> = (0..nr / 2).map(|i| self.c.turns_by(i)).collect();
+        let plain = &self.batch.plain;
+        // SAFETY: the buffer has n_ctx rows a conversation, and the graphics processor is not at work when this is called
+        let rows = unsafe { std::slice::from_raw_parts_mut((self.batch.turn.contents() as *mut f32).add(slot * n_ctx * nr), n_ctx * nr) };
+        for cell in from..n_ctx {
+            let place = cells.get(cell - from).copied().unwrap_or([next + (cell - from - cells.len()) as u32; 3]);
+            let row = &mut rows[cell * nr..(cell + 1) * nr];
+            if place[0] == place[1] && place[1] == place[2] {
+                let p = (place[0] as usize).min(n_ctx - 1);
+                row.copy_from_slice(&plain[p * nr..(p + 1) * nr]);
+                continue;
+            }
+            for (i, k) in by.iter().enumerate() {
+                // (a pair that turns by none: the table's row for position 0, no turning)
+                let p = k.map_or(0, |k| (place[k] as usize).min(n_ctx - 1));
+                row[2 * i] = plain[p * nr + 2 * i];
+                row[2 * i + 1] = plain[p * nr + 2 * i + 1];
+            }
+        }
+        self.laid[slot] = !(cells.is_empty() && next as usize == from);
     }
 
     /// A conversation's tokens.
