@@ -619,6 +619,15 @@ MVR(mvr4, 4)
 MVR(mvr6, 6)
 MVR(mvr8, 8)
 
+// what the last layer left at each conversation's token (the rows of h), copied to the conversation's own row for
+// its position: `rows` floats before a conversation's first row, `cols` rows to a conversation
+kernel void hkeep_b(constant Bp &p [[buffer(0)]], const device float *h [[buffer(1)]], device float *hid [[buffer(2)]],
+                    const device uint *ri [[buffer(3)]], uint2 g [[thread_position_in_grid]]) {
+    uint k = g.x, t = g.y;
+    if (k >= p.d || t >= p.nt) return;
+    hid[(ri[2 * t] * p.cols + ri[2 * t + 1] + 1) * p.d + k] = h[t * p.d + k];
+}
+
 // nothing: put in an order's place to time the order by its absence (KGPU_OFF=name,name)
 kernel void nop_b(constant Bp &p [[buffer(0)]], uint i [[thread_position_in_grid]]) {
 }
@@ -881,7 +890,7 @@ kernel void conv_b(constant Bp &p [[buffer(0)]], const device float *raw [[buffe
 
 // the batch's last three q-k-v kept for the tokens to come
 kernel void keep_b(constant Bp &p [[buffer(0)]], const device float *raw [[buffer(1)]], device float *hist [[buffer(2)]],
-                   const device uint *ri [[buffer(3)]], uint2 g [[thread_position_in_grid]]) {
+                   const device uint *ri [[buffer(3)]], device float *was [[buffer(4)]], uint2 g [[thread_position_in_grid]]) {
     uint c = g.x;
     if (c >= p.cd || g.y >= p.nt) return;
     if (p.flags & 8) {
@@ -890,6 +899,8 @@ kernel void keep_b(constant Bp &p [[buffer(0)]], const device float *raw [[buffe
     }
     if (g.y >= 3) return;
     uint t = p.nt - 1 - g.y;
+    // (flag 64: what the batch's last token writes over is put aside first, so that the token can be taken back)
+    if ((p.flags & 64) && g.y == 0) was[p.f2 + ((p.pos0 + t) % 3) * p.cd + c] = hist[p.lbase + ((p.pos0 + t) % 3) * p.cd + c];
     hist[p.lbase + ((p.pos0 + t) % 3) * p.cd + c] = raw[t * p.cd + c];
 }
 
@@ -921,6 +932,7 @@ kernel void dab_b(constant Bp &p [[buffer(0)]], device float *ab [[buffer(1)]], 
 kernel void delta_p(constant Bp &p [[buffer(0)]], const device float4 *c4 [[buffer(1)]], const device float *c [[buffer(2)]],
                     const device float *ab [[buffer(3)]], const device float *F [[buffer(4)]], device float4 *st [[buffer(5)]],
                     device float *o [[buffer(6)]],
+                    device float4 *was [[buffer(7)]],
                     uint3 tg [[threadgroup_position_in_grid]], ushort ti [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
     uint r = tg.x * p.sgs + sg;
     if (r >= p.nv * p.vd) return;
@@ -936,6 +948,8 @@ kernel void delta_p(constant Bp &p [[buffer(0)]], const device float4 *c4 [[buff
         s += k * d;
         float out = simd_sum(dot(s, q));
         if (ti == 0) o[t * p.ys + r] = out;
+        // (flag 64: the matrix as it is before the batch's last token is put aside, see `keep_b`)
+        if ((p.flags & 64) && t + 2 == p.nt) was[(p.f2 + (h * p.vd + i) * p.kd) / 4 + ti] = s;
     }
     st[at] = s;
 }
@@ -1200,7 +1214,7 @@ kernel void down_b(constant Bp &p [[buffer(0)]], const device uchar *DE [[buffer
 }
 "#;
 
-pub const KERNELS: [&str; 42] = ["dprep_b", "dab_b", "delta_p", "half_b", "gather_h", "silu_mul_xh", "silu_mul_sh", "count_b", "runs_b", "fill_b", "gather_b", "silu_mul_x", "silu_mul_s", "slotsum_x", "nop_b", "delta_r", "norm_r", "mvr1", "mvr2", "mvr3", "mvr4", "mvr6", "mvr8", "attsm_b", "attgate_b", "tiles_b", "gemm", "clear_b", "group_b", "silu_mul_b", "slotsum_b", "embed_b", "norm_b", "conv_b", "keep_b", "normgate_b", "aprep_b", "attend_b", "shgate_b", "route2_b", "gateup_b", "down_b"];
+pub const KERNELS: [&str; 43] = ["hkeep_b", "dprep_b", "dab_b", "delta_p", "half_b", "gather_h", "silu_mul_xh", "silu_mul_sh", "count_b", "runs_b", "fill_b", "gather_b", "silu_mul_x", "silu_mul_s", "slotsum_x", "nop_b", "delta_r", "norm_r", "mvr1", "mvr2", "mvr3", "mvr4", "mvr6", "mvr8", "attsm_b", "attgate_b", "tiles_b", "gemm", "clear_b", "group_b", "silu_mul_b", "slotsum_b", "embed_b", "norm_b", "conv_b", "keep_b", "normgate_b", "aprep_b", "attend_b", "shgate_b", "route2_b", "gateup_b", "down_b"];
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -1253,6 +1267,8 @@ struct Bp {
 
 /// The working buffers of a batch: a stretch a token in each.
 pub struct Bufs {
+    /// the head's way in for a batch: a token's vector and the hidden state before it, side by side
+    ehb: Buffer,
     x: Buffer,
     h: Buffer,
     raw: Buffer,
@@ -1322,7 +1338,7 @@ fn size(w: u64, h: u64) -> MTLSize {
 impl Bufs {
     /// Every one of them (to be kept ready for the graphics processor).
     pub fn all(&self) -> Vec<&Buffer> {
-        vec![&self.x, &self.h, &self.raw, &self.conv, &self.z, &self.ab, &self.o, &self.y, &self.qg, &self.kv, &self.qr, &self.mixed, &self.sc, &self.rt, &self.sel, &self.sw, &self.act, &self.g, &self.u, &self.dout, &self.cnt, &self.list, &self.table, &self.base, &self.fill, &self.runs, &self.cover, &self.ent, &self.pos, &self.hx, &self.gx, &self.ux, &self.actx, &self.doutx, &self.hh, &self.yh, &self.mixedh, &self.acth, &self.hxh, &self.actxh, &self.turn, &self.ri, &self.logits]
+        vec![&self.ehb, &self.x, &self.h, &self.raw, &self.conv, &self.z, &self.ab, &self.o, &self.y, &self.qg, &self.kv, &self.qr, &self.mixed, &self.sc, &self.rt, &self.sel, &self.sw, &self.act, &self.g, &self.u, &self.dout, &self.cnt, &self.list, &self.table, &self.base, &self.fill, &self.runs, &self.cover, &self.ent, &self.pos, &self.hx, &self.gx, &self.ux, &self.actx, &self.doutx, &self.hh, &self.yh, &self.mixedh, &self.acth, &self.hxh, &self.actxh, &self.turn, &self.ri, &self.logits]
     }
 
     pub fn new(dev: &Device, o: &crate::ornith::Cfg, n_ctx: usize) -> Bufs {
@@ -1342,6 +1358,7 @@ impl Bufs {
         Bufs {
             x: room(o.d),
             h: room(o.d),
+            ehb: room(2 * o.d),
             raw: room(o.conv_dim()),
             conv: room(o.conv_dim()),
             z: room(o.d_inner),
@@ -1446,8 +1463,8 @@ impl Ornith {
             None => (2, floats.1, floats.2, floats.0, &self.f),
         };
         let p = Bp { ty, rows: rows as u32, cols: cols as u32, wbase, xs: x.1 as u32, ys: y.1 as u32, yoff: y.2 as u32, flags: if add { 2 } else { 0 }, ..*b };
-        if b.flags & 8 != 0 {
-            // a few conversations' tokens: a row to 32 threads, its weights read once for all of them
+        if b.flags & (8 | 32) != 0 {
+            // a few conversations' tokens (or a conversation's next few): a row to 32 threads, its weights read once for all of them
             assert!(p.nt as usize <= TOGETHER && cols % 256 == 0 && wbase % 4 == 0 && x.1 % 4 == 0);
             let env = |name: &str, or: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
             let rps = if rows > 100_000 { env("KGPU_MVR_OUT", self.out_rps) } else { env("KGPU_MVR_RPS", 1).min((rows as u64 / 64).max(1)) };
@@ -1645,7 +1662,7 @@ impl Ornith {
     /// again by itself if it wants that — no: the last token is left out by the caller and read by `token`.
     /// Sent and waited for here. With `prof`, every order by itself, and how long each took (name, seconds).
     pub fn batch(&self, slot: usize, pos0: usize, tok0: usize, nt: usize, prof: bool) -> Vec<(&'static str, f64)> {
-        objc::rc::autoreleasepool(|| self.batch_in(slot, pos0, tok0, nt, prof, None))
+        objc::rc::autoreleasepool(|| self.batch_in(slot, pos0, tok0, nt, prof, None, false, false, None))
     }
 
     /// Several conversations take a token each, together: `rows` are (conversation, position), and each
@@ -1663,7 +1680,7 @@ impl Ornith {
         for (i, (slot, pos)) in rows.iter().enumerate() {
             (ri[2 * i], ri[2 * i + 1]) = (*slot as u32, *pos as u32);
         }
-        objc::rc::autoreleasepool(|| self.batch_in(0, 0, 0, rows.len(), prof, Some(rows)))
+        objc::rc::autoreleasepool(|| self.batch_in(0, 0, 0, rows.len(), prof, Some(rows), false, false, None))
     }
 
     /// What may follow the token of row `row` of the last `step`.
@@ -1673,13 +1690,52 @@ impl Ornith {
         unsafe { std::slice::from_raw_parts((self.batch.logits.contents() as *const f32).add(row * self.c.n_vocab), self.c.n_vocab) }
     }
 
-    fn batch_in(&self, slot: usize, pos0: usize, tok0: usize, nt: usize, prof: bool, rows: Option<&[(usize, usize)]>) -> Vec<(&'static str, f64)> {
+    /// The token at position `pos0` of conversation `slot` and the one after it (both already among its tokens),
+    /// taken in together: the weights the two share are read once. What may follow each is in `logits_of(0)`
+    /// and `logits_of(1)`, what the last layer left at each in `hidden_at`; and the second can be taken back
+    /// (`undo_last`), which is what a guessed token needs when the guess was wrong. The arithmetic is the
+    /// one-token path's, number for number.
+    pub fn pair(&self, slot: usize, pos0: usize) {
+        objc::rc::autoreleasepool(|| self.batch_in(slot, pos0, pos0, 2, false, None, true, false, None));
+    }
+
+    /// A go of writing with a guess, all of it one command buffer: the head reads the token at `pos` (and
+    /// first, with `caught`, the one before it, which it has not read because the last guess was right) and
+    /// writes its guess at `pos + 1`; then `pair` reads the two. With `undo` the token last read at `pos`, a
+    /// wrong guess, is taken back first. Afterwards: the guess is among the tokens at `pos + 1`, what may
+    /// follow the token at `pos` in `logits_of(0)`, and if that is the guess, what follows it in `logits_of(1)`.
+    pub fn guess_pair(&self, slot: usize, pos: usize, undo: bool, caught: bool, wide: bool) {
+        let pre = |cb: &CommandBufferRef| {
+            if undo {
+                self.undo_blit(cb, slot, pos);
+            }
+            let enc = cb.new_compute_command_encoder();
+            if caught {
+                self.guess(enc, slot, pos - 1, false, false, wide);
+            }
+            self.guess(enc, slot, pos, true, true, wide);
+            enc.end_encoding();
+        };
+        objc::rc::autoreleasepool(|| self.batch_in(slot, pos, pos, 2, false, None, true, false, Some(&pre)));
+    }
+
+    /// The head for guessing ahead reads `nt` tokens of conversation `slot` from position `pos0` on in one go
+    /// (a question the model has read: the head has to read every token the model reads).
+    pub fn head_batch(&self, slot: usize, pos0: usize, nt: usize) {
+        objc::rc::autoreleasepool(|| self.batch_in(slot, pos0, pos0, nt, false, None, false, true, None));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn batch_in(&self, slot: usize, pos0: usize, tok0: usize, nt: usize, prof: bool, rows: Option<&[(usize, usize)]>, few: bool, head: bool, pre: Option<&dyn Fn(&CommandBufferRef)>) -> Vec<(&'static str, f64)> {
+        assert!(!few || (rows.is_none() && nt <= TOGETHER));
         assert!(nt >= 1 && nt <= BATCH && pos0 + nt <= self.n_ctx);
         let own = rows.is_some();
-        let mut seg = Seg::new(&self.queue, prof);
+        let mut seg = Seg::new(&self.queue, prof, pre);
         let mut enc = seg.enc;
         let (c, w) = (&self.c, &self.batch);
-        let b = Bp { flags: if own { 8 } else { 0 }, ..self.bp(pos0, nt) };
+        // (32: a few tokens of one conversation, the products made as for a few conversations)
+        let b = Bp { flags: if own { 8 } else if few || (head && nt <= 8) { 32 } else { 0 }, ..self.bp(pos0, nt) };
+        let aside = if few { 64 } else { 0 };
         let (d, cd, di) = (c.d, c.conv_dim(), c.d_inner);
         // a few tokens: each one's experts by themselves; many: the experts' matrices once for all who picked them
         let grouped = !own && std::env::var("KGPU_GROUPED").ok().and_then(|v| v.parse::<usize>().ok()).map_or(nt >= 64, |v| nt >= v);
@@ -1687,7 +1743,23 @@ impl Ornith {
         self.bset(enc, "embed_b", &Bp { tok0: (slot * self.n_ctx + tok0) as u32, xs: d as u32, ..b }, &[(1, &self.embd.buf), (2, &self.tok), (3, &w.x), (4, &w.ri)]);
         enc.dispatch_threads(size(d as u64, ntu), size(64, 1));
         enc = seg.mark("embed_b");
-        for l in &self.layers {
+        if head {
+            // the head's way in: the tokens' vectors through one norm, the hidden states before them through
+            // another, side by side; then the matrix that makes one vector of the two
+            let nx = self.nextn.as_ref().expect("the file has no head for guessing ahead");
+            let p = Bp { xs: d as u32, ys: 2 * d as u32, ..b };
+            self.bset(enc, "norm_b", &Bp { f0: nx.enorm, ..p }, &[(1, &w.x), (2, &self.f), (3, &w.ehb)]);
+            enc.dispatch_thread_groups(size(ntu, 1), size(1024, 1));
+            enc = seg.join("norm_b");
+            self.bset(enc, "norm_b", &Bp { f0: nx.hnorm, ..p }, &[(1, &self.hid), (2, &self.f), (3, &w.ehb)]);
+            enc.set_buffer(1, Some(&self.hid), ((self.hrow(slot, pos0) - d) * 4) as u64);
+            enc.set_buffer(3, Some(&w.ehb), (d * 4) as u64);
+            enc.dispatch_thread_groups(size(ntu, 1), size(1024, 1));
+            enc = seg.mark("norm_b");
+            self.gemm(enc, &b, Some(&nx.eh), (0, 0, 0), (&w.ehb, 2 * d), (&w.x, d, 0), false);
+            enc = seg.mark("products");
+        }
+        for l in if head { &self.layers[c.n_layer..] } else { &self.layers[..c.n_layer] } {
             self.norm_b(enc, &b, l.norm1, false);
             enc = seg.mark("norm_b");
             if self.halve(enc, &w.h, nt * d) {
@@ -1701,7 +1773,7 @@ impl Ornith {
                 enc = seg.join("products");
                 self.gemm(enc, &b, Some(beta), none, (&w.h, d), (&w.ab, 2 * c.v_heads, c.v_heads), false);
                 enc = seg.mark("products");
-                let kept = Bp { lbase: (slot * self.hs + l.nth * 3 * cd) as u32, f0: l.conv, ..b };
+                let kept = Bp { lbase: (slot * self.hs + l.nth * 3 * cd) as u32, f0: l.conv, f2: (l.nth * 3 * cd) as u32, flags: b.flags | aside, ..b };
                 self.bset(enc, "conv_b", &kept, &[(1, &w.raw), (2, &self.hist), (3, &self.f), (4, &w.conv), (5, &w.ri)]);
                 enc.dispatch_threads(size(cd as u64, ntu), size(64, 1));
                 enc = seg.mark("conv_b");
@@ -1715,16 +1787,16 @@ impl Ornith {
                     enc.dispatch_threads(size(c.v_heads as u64, ntu), size(c.v_heads as u64, 1));
                     enc = seg.mark("conv_b");
                 }
-                self.bset(enc, "keep_b", &kept, &[(1, &w.raw), (2, &self.hist), (3, &w.ri)]);
+                self.bset(enc, "keep_b", &kept, &[(1, &w.raw), (2, &self.hist), (3, &w.ri), (4, &self.hist_was)]);
                 enc.dispatch_threads(size(cd as u64, if own { ntu } else { ntu.min(3) }), size(64, 1));
                 // (the state's order neither reads nor writes what this one does)
                 enc = seg.join("keep_b");
-                let p = Bp { lbase: (slot * self.ss + l.nth * c.v_heads * c.v_dim * c.k_dim) as u32, f0: l.a, f1: l.dt, xs: 2 * c.v_heads as u32, ys: di as u32, ..b };
+                let p = Bp { lbase: (slot * self.ss + l.nth * c.v_heads * c.v_dim * c.k_dim) as u32, f0: l.a, f1: l.dt, f2: (l.nth * c.v_heads * c.v_dim * c.k_dim) as u32, flags: b.flags | aside, xs: 2 * c.v_heads as u32, ys: di as u32, ..b };
                 if own {
                     self.bset(enc, "delta_r", &p, &[(1, &w.conv), (2, &w.conv), (3, &w.ab), (4, &self.f), (5, &self.state), (6, &w.o), (7, &w.ri)]);
                     self.brows(enc, nt * c.v_heads * c.v_dim);
                 } else {
-                    self.bset(enc, "delta_p", &p, &[(1, &w.conv), (2, &w.conv), (3, &w.ab), (4, &self.f), (5, &self.state), (6, &w.o)]);
+                    self.bset(enc, "delta_p", &p, &[(1, &w.conv), (2, &w.conv), (3, &w.ab), (4, &self.f), (5, &self.state), (6, &w.o), (7, &self.state_was)]);
                     self.brows(enc, c.v_heads * c.v_dim);
                 }
                 // z is wanted only after the state's order, which goes token by token and leaves the graphics
@@ -1908,10 +1980,32 @@ impl Ornith {
                 enc = seg.mark("down_b");
             }
         }
+        if !own && !few && !head && self.nextn.is_some() {
+            // what the last layer left at each of the tokens, kept in its row for the head that guesses ahead
+            self.bset(enc, "norm_b", &Bp { f0: self.out_norm, xs: d as u32, ys: d as u32, ..b }, &[(1, &w.x), (2, &self.f), (3, &self.hid)]);
+            enc.set_buffer(3, Some(&self.hid), (self.hrow(slot, pos0) * 4) as u64);
+            enc.dispatch_thread_groups(size(ntu, 1), size(1024, 1));
+            enc = seg.mark("norm_b");
+        }
+        if few {
+            // what the last layer left at each of the tokens, kept in its row; then what may follow each
+            let at = self.hrow(slot, pos0);
+            self.bset(enc, "norm_b", &Bp { f0: self.out_norm, xs: d as u32, ys: d as u32, ..b }, &[(1, &w.x), (2, &self.f), (3, &self.hid)]);
+            enc.set_buffer(3, Some(&self.hid), (at * 4) as u64);
+            enc.dispatch_thread_groups(size(ntu, 1), size(1024, 1));
+            enc = seg.mark("norm_b");
+            self.gemm(enc, &Bp { xoff: at as u32, ..b }, Some(&self.output), (0, 0, 0), (&self.hid, d), (&w.logits, c.n_vocab, 0), false);
+            enc = seg.mark("products");
+        }
         if own {
             // what may follow each conversation's token
             self.norm_b(enc, &b, self.out_norm, false);
             enc = seg.mark("norm_b");
+            if self.nextn.is_some() {
+                self.bset(enc, "hkeep_b", &Bp { cols: (self.n_ctx + 1) as u32, ..b }, &[(1, &w.h), (2, &self.hid), (3, &w.ri)]);
+                enc.dispatch_threads(size(d as u64, ntu), size(64, 1));
+                enc = seg.join("norm_b");
+            }
             self.gemm(enc, &b, Some(&self.output), (0, 0, 0), (&w.h, d), (&w.logits, c.n_vocab, 0), false);
             enc = seg.mark("products");
         }
@@ -1930,9 +2024,13 @@ struct Seg<'a> {
 }
 
 impl<'a> Seg<'a> {
-    fn new(queue: &'a CommandQueue, prof: bool) -> Seg<'a> {
+    /// `pre`: orders of the caller's own, written into the same command buffer before the batch's.
+    fn new(queue: &'a CommandQueue, prof: bool, pre: Option<&dyn Fn(&CommandBufferRef)>) -> Seg<'a> {
         crate::ornith_gpu::used();
         let cb = queue.new_command_buffer();
+        if let Some(f) = pre {
+            f(cb);
+        }
         Seg { queue, cb, enc: crate::ornith_gpu::encoder(cb), times: prof.then(Vec::new), t: std::time::Instant::now() }
     }
 

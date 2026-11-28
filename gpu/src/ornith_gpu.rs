@@ -353,18 +353,23 @@ kernel void route1(constant R &p [[buffer(0)]], const device float4 *F4 [[buffer
 
 // the experts with the largest numbers, and their shares (one group of 1024 threads: an expert's place among
 // the others is counted by four threads, a quarter of the others each)
+// (the others are looked at four at a time: a thread's long loop is what an order of one group costs)
 kernel void route2(constant R &p [[buffer(0)]], const device float *rt [[buffer(1)]], device uint *sel [[buffer(2)]],
-                   device float *sw [[buffer(3)]], uint t [[thread_index_in_threadgroup]]) {
+                   device float *sw [[buffer(3)]], const device float4 *rt4 [[buffer(4)]], uint t [[thread_index_in_threadgroup]]) {
     threadgroup uint cnt[1024];
     threadgroup uint s8[16];
     threadgroup float l8[16];
-    uint n = p.n_exp, i = t % n, k0 = (t / n) * (n / 4);
+    uint n = p.n_exp, i = t % n, k0 = (t / n) * (n / 16);
     float li = rt[i];
-    uint c = 0;
-    for (uint j = k0; j < k0 + n / 4; j++) {
-        float lj = rt[j];
-        c += (lj > li || (lj == li && j < i)) ? 1 : 0;
+    float4 li4 = float4(li), one = float4(1.0f), none = float4(0.0f);
+    float cf = 0.0f;
+    for (uint j = k0; j < k0 + n / 16; j++) {
+        float4 lj = rt4[j];
+        uint4 at = uint4(j * 4) + uint4(0, 1, 2, 3);
+        float4 m = max(select(none, one, lj > li4), select(none, one, lj == li4) * select(none, one, at < uint4(i)));
+        cf += m.x + m.y + m.z + m.w;
     }
+    uint c = uint(cf);
     cnt[t] = c;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (t < n) {
@@ -560,6 +565,15 @@ pub(crate) struct Layer {
     pub(crate) nth: usize,
 }
 
+/// The model's own head for guessing a token further ahead (its block is the layer after the model's last one,
+/// an attention layer with a cache of its own): what joins a token's vector to the model's last hidden state.
+pub(crate) struct Nextn {
+    pub(crate) eh: Wt,
+    pub(crate) enorm: u32,
+    pub(crate) hnorm: u32,
+    pub(crate) head_norm: u32,
+}
+
 /// Places a conversation has for copies of what its state layers keep (see `keep`).
 pub const MARKS: usize = 2;
 
@@ -572,14 +586,22 @@ pub struct Ornith {
     pub(crate) output: Wt,
     pub(crate) out_norm: u32,
     pub(crate) layers: Vec<Layer>,
+    pub(crate) nextn: Option<Nextn>,
+    /// rows of the vocabulary the head looks through for a guess
+    pub(crate) head_rows: usize,
+    /// a token's vector and the hidden state before it, each through its norm, one after the other (the head's input)
+    pub(crate) eh: Buffer,
     pub(crate) f: Buffer,
     pub(crate) x: Buffer,
     pub(crate) h: Buffer,
     pub(crate) hist: Buffer,
     pub(crate) state: Buffer,
     /// copies of one conversation's stretch of the two, taken before the graphics processor writes several tokens by itself
-    hist_was: Buffer,
-    state_was: Buffer,
+    pub(crate) hist_was: Buffer,
+    pub(crate) state_was: Buffer,
+    /// what the last layer left at every token of every conversation, after the last norm (a row of noughts
+    /// before each conversation's first): what the head for guessing ahead reads
+    pub(crate) hid: Buffer,
     pub(crate) qkvc: Buffer,
     pub(crate) z: Buffer,
     pub(crate) ab: Buffer,
@@ -771,9 +793,11 @@ impl Ornith {
             at as u32
         };
         let (mut layers, mut n_state, mut n_attn) = (Vec::new(), 0, 0);
-        for il in 0..c.n_layer {
+        // (the blocks after the model's layers are the head's: attention layers, loaded like the others)
+        let n_blocks = g.uint("qwen35moe.block_count").map_or(c.n_layer, |v| v as usize);
+        for il in 0..n_blocks {
             let n = |what: &str| format!("blk.{il}.{what}");
-            let state = c.keeps_state(il);
+            let state = il < c.n_layer && c.keeps_state(il);
             let nth = if state { n_state } else { n_attn };
             if state {
                 n_state += 1;
@@ -811,6 +835,10 @@ impl Ornith {
             assert!(layer.ge.ty == 0 && layer.ue.ty == 0 && layer.gs.ty == 0 && layer.us.ty == 0, "layer {il}: an expert's gate or up is not 4 bits");
             layers.push(layer);
         }
+        let nextn = (n_blocks == c.n_layer + 1).then(|| {
+            let n = |what: &str| format!("blk.{}.nextn.{what}.weight", c.n_layer);
+            Nextn { eh: wt(&n("eh_proj")), enorm: ft(&n("enorm")), hnorm: ft(&n("hnorm")), head_norm: ft(&n("shared_head_norm")) }
+        });
         let out_norm = ft("output_norm.weight");
         let (embd, output) = (wt("token_embd.weight"), wt("output.weight"));
         assert!(embd.ty == 0, "the token matrix is not 4 bits");
@@ -858,6 +886,10 @@ impl Ornith {
             out_rps: env("KGPU_OUT_RPS", 4),
             rps: [env("KGPU_RPS_IN", 1), env("KGPU_RPS_GU", 1), env("KGPU_RPS_DOWN", 1), env("KGPU_RPS_OUT", 1)],
             layers,
+            nextn,
+            head_rows: match env("KGPU_HEAD_ROWS", 65536) { 0 => usize::MAX, n => (n as usize).next_multiple_of(64) },
+            eh: room(2 * c.d),
+            hid: room(slots * (n_ctx + 1) * c.d),
             n_ctx,
             bytes,
             c,
@@ -873,6 +905,8 @@ impl Ornith {
             all.extend([&l.qkv, &l.z, &l.alpha, &l.beta, &l.q, &l.k, &l.v].into_iter().flatten().map(|w| &w.buf));
             all.extend([&l.out, &l.ge, &l.ue, &l.de, &l.gs, &l.us, &l.ds].map(|w| &w.buf));
         }
+        all.extend([&self.eh, &self.hid]);
+        all.extend(self.nextn.iter().map(|n| &n.eh.buf));
         all.extend(self.batch.all());
         all
     }
@@ -918,9 +952,10 @@ impl Ornith {
     }
 
     /// out[ooff..] (+)= w . x
-    fn mv(&self, enc: &ComputeCommandEncoderRef, b: &R, w: &Wt, x: &Buffer, out: &Buffer, ooff: usize, flags: u32, rps: u64) {
+    fn mv(&self, enc: &ComputeCommandEncoderRef, b: &R, w: &Wt, x: (&Buffer, usize), out: &Buffer, ooff: usize, flags: u32, rps: u64) {
         let p = R { ty: w.ty, rows: w.rows as u32, nsb: (w.cols / 256) as u32, flags, ooff: ooff as u32, rps: rps as u32, ..*b };
-        self.set(enc, "mv", &p, &[(1, &w.buf), (2, &w.buf), (3, x), (4, out), (5, &self.hist), (6, &self.f)]);
+        self.set(enc, "mv", &p, &[(1, &w.buf), (2, &w.buf), (3, x.0), (4, out), (5, &self.hist), (6, &self.f)]);
+        enc.set_buffer(3, Some(x.0), (x.1 * 4) as u64);
         self.rows(enc, w.rows, rps);
     }
 
@@ -988,7 +1023,7 @@ impl Ornith {
                 enc.dispatch_thread_groups(size(c.v_heads as u64), size(c.v_dim as u64));
             }
             if on(7) {
-                self.mv(enc, &b, &l.out, &self.y, &self.x, 0, 2, self.rps[3]);
+                self.mv(enc, &b, &l.out, (&self.y, 0), &self.x, 0, 2, self.rps[3]);
             }
         } else {
             let (q, k, v) = (l.q.as_ref().unwrap(), l.k.as_ref().unwrap(), l.v.as_ref().unwrap());
@@ -1015,7 +1050,7 @@ impl Ornith {
                 enc.dispatch_thread_groups(size(c.n_head as u64), size(1024));
             }
             if on(7) {
-                self.mv(enc, &b, &l.out, &self.mixed, &self.x, 0, 2, self.rps[3]);
+                self.mv(enc, &b, &l.out, (&self.mixed, 0), &self.x, 0, 2, self.rps[3]);
             }
         }
         // the feed-forward
@@ -1024,7 +1059,7 @@ impl Ornith {
             self.rows(enc, c.n_exp + 1, 1);
         }
         if on(10) {
-            self.set(enc, "route2", &b, &[(1, &self.rt), (2, &self.sel), (3, &self.sw)]);
+            self.set(enc, "route2", &b, &[(1, &self.rt), (2, &self.sel), (3, &self.sw), (4, &self.rt)]);
             enc.dispatch_thread_groups(size(1), size(1024));
         }
         let p = R { nsb: (c.d / 256) as u32, rps: self.rps[1] as u32, ..b };
@@ -1046,14 +1081,94 @@ impl Ornith {
     }
 
     /// What may follow, and with `pick` the likeliest of it written at place `into` of the tokens.
-    pub fn head(&self, enc: &ComputeCommandEncoderRef, pos: usize, pick: Option<usize>) {
+    pub fn head(&self, enc: &ComputeCommandEncoderRef, slot: usize, pos: usize, pick: Option<usize>) {
         let b = self.base(pos);
-        self.norm(enc, &b, self.out_norm);
-        self.mv(enc, &b, &self.output, &self.h, &self.logits, 0, 0, self.out_rps);
+        // what the last layer left, through the last norm, goes to the conversation's row for the position
+        // (the head for guessing ahead reads it there), and the product over the vocabulary reads it there
+        let at = self.hrow(slot, pos);
+        self.set(enc, "norm", &R { f0: self.out_norm, ..b }, &[(1, &self.x), (2, &self.f), (3, &self.hid)]);
+        enc.set_buffer(3, Some(&self.hid), (at * 4) as u64);
+        enc.dispatch_thread_groups(size(1), size(1024));
+        self.mv(enc, &b, &self.output, (&self.hid, at), &self.logits, 0, 0, self.out_rps);
         if let Some(into) = pick {
             self.set(enc, "pick", &R { n: self.c.n_vocab as u32, tok: into as u32, ..b }, &[(1, &self.logits), (2, &self.tok)]);
             enc.dispatch_thread_groups(size(1), size(1024));
         }
+    }
+
+    /// Whether the file has the model's own head for guessing a token further ahead.
+    pub fn guesses(&self) -> bool {
+        self.nextn.is_some()
+    }
+
+    /// The orders of the model's own head at position `pos` of conversation `slot`: it reads the token there
+    /// with what the model's last layer left at the token before (the row before in `hid`: noughts at a
+    /// conversation's first token) and keeps its own keys and values for the position; it has to read every
+    /// token the model reads, in turn. With `want`, what may follow the token AFTER this one is left in
+    /// `logits`; with `pick` too, the likeliest of it is written among the tokens at position `pos + 1`: the
+    /// guess, to be read beside the true token (`guess_pair`).
+    pub fn guess(&self, enc: &ComputeCommandEncoderRef, slot: usize, pos: usize, want: bool, pick: bool, wide: bool) {
+        let nx = self.nextn.as_ref().expect("the file has no head for guessing ahead");
+        let (d, b) = (self.c.d, self.base(pos));
+        self.embed(enc, slot, pos, pos);
+        self.set(enc, "norm", &R { f0: nx.enorm, ..b }, &[(1, &self.x), (2, &self.f), (3, &self.eh)]);
+        enc.dispatch_thread_groups(size(1), size(1024));
+        self.set(enc, "norm", &R { f0: nx.hnorm, ..b }, &[(1, &self.hid), (2, &self.f), (3, &self.eh)]);
+        enc.set_buffer(1, Some(&self.hid), ((self.hrow(slot, pos) - d) * 4) as u64);
+        enc.set_buffer(3, Some(&self.eh), (d * 4) as u64);
+        enc.dispatch_thread_groups(size(1), size(1024));
+        self.mv(enc, &b, &nx.eh, (&self.eh, 0), &self.x, 0, 0, self.rps[3]);
+        self.layer(enc, slot, self.c.n_layer, pos);
+        if want {
+            self.norm(enc, &b, nx.head_norm);
+            // A guess is only ever a guess: the model reads it beside the true token and keeps what it would
+            // have written itself. So the head need not look through the whole vocabulary for its likeliest
+            // word: the first `short` rows hold nearly every word it is right about (measured: see the notes),
+            // and a product over a quarter of the rows costs a quarter. KGPU_HEAD_ROWS=0: all of them.
+            // (`wide`: all of them, for a conversation whose words lie further on: Chinese)
+            let short = if pick && !wide { self.head_rows.min(self.c.n_vocab) } else { self.c.n_vocab };
+            let out = Wt { buf: self.output.buf.clone(), ty: self.output.ty, rows: short, cols: self.output.cols };
+            self.mv(enc, &b, &out, (&self.h, 0), &self.logits, 0, 0, self.out_rps);
+            if pick {
+                self.set(enc, "pick", &R { n: short as u32, tok: (slot * self.n_ctx + pos + 1) as u32, ..b }, &[(1, &self.logits), (2, &self.tok)]);
+                enc.dispatch_thread_groups(size(1), size(1024));
+            }
+        }
+    }
+
+    /// Where conversation `slot`'s row for position `pos` begins in `hid`, in floats (pos + 1 rows in: row 0 is noughts).
+    pub(crate) fn hrow(&self, slot: usize, pos: usize) -> usize {
+        (slot * (self.n_ctx + 1) + pos + 1) * self.c.d
+    }
+
+    /// What the last layer left at position `pos` of conversation `slot` when `pair` read it.
+    pub fn hidden_at(&self, slot: usize, pos: usize) -> &[f32] {
+        // SAFETY: the buffer holds the row, and the graphics processor is not at work
+        unsafe { std::slice::from_raw_parts((self.hid.contents() as *const f32).add(self.hrow(slot, pos)), self.c.d) }
+    }
+
+    /// The last token `pair` took in (at position `pos`) is taken back: the state layers of conversation `slot`
+    /// are as after the token before it. (Attention's keys and values need no taking back: the token that
+    /// comes there instead writes its own.)
+    pub fn undo_last(&self, slot: usize, pos: usize) {
+        objc::rc::autoreleasepool(|| {
+            let cb = self.queue.new_command_buffer();
+            self.undo_blit(cb, slot, pos);
+            cb.commit();
+            cb.wait_until_completed();
+        });
+    }
+
+    /// `undo_last`'s copying, written into a command buffer of the caller's.
+    pub(crate) fn undo_blit(&self, cb: &CommandBufferRef, slot: usize, pos: usize) {
+        let (c, cd) = (&self.c, self.c.conv_dim());
+        let blit = cb.new_blit_command_encoder();
+        blit.copy_from_buffer(&self.state_was, 0, &self.state, (slot * self.ss * 4) as u64, (self.ss * 4) as u64);
+        for l in self.layers[..c.n_layer].iter().filter(|l| l.qkv.is_some()) {
+            let at = l.nth * 3 * cd + (pos % 3) * cd;
+            blit.copy_from_buffer(&self.hist_was, (at * 4) as u64, &self.hist, ((slot * self.hs + at) * 4) as u64, (cd * 4) as u64);
+        }
+        blit.end_encoding();
     }
 
     /// The orders for one token of conversation `slot`: the token at its place `tok` taken in at position `pos`.
@@ -1063,7 +1178,7 @@ impl Ornith {
             self.layer(enc, slot, il, pos);
         }
         if want {
-            self.head(enc, pos, pick.then_some(slot * self.n_ctx + tok + 1));
+            self.head(enc, slot, pos, pick.then_some(slot * self.n_ctx + tok + 1));
         }
     }
 

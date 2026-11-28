@@ -690,7 +690,7 @@ fn ornith_check(path: &str, message: &str) {
         let wd = a.iter().zip(&b).fold(0.0f32, |m, (x, y)| m.max((x.1 - y.1).abs()));
         println!("layer {:2} ({}): differs by {:.1e}; experts {}", il, if gpu.c.keeps_state(il) { "state    " } else { "attention" }, d, if same { format!("the same, shares within {:.1e}", wd) } else { format!("DIFFERENT {:?} for {:?}", a, b) });
     }
-    gpu.run(|enc| gpu.head(enc, last, None));
+    gpu.run(|enc| gpu.head(enc, 0, last, None));
     println!("worst layer: {:.1e}", worst);
     println!("processor:          {}", top(&tk, &want, 5));
     println!("graphics processor: {}", top(&tk, gpu.logits(), 5));
@@ -725,7 +725,7 @@ fn ornith_prof(path: &str, pos: usize) {
             eprintln!("      {:26} {:7.1} microseconds, x {:2.0} = {:5.2} ms", part, us, n, us * n / 1e3);
         }
     }
-    let us = time(&|enc| gpu.head(enc, pos, None));
+    let us = time(&|enc| gpu.head(enc, 0, pos, None));
     total += us;
     eprintln!("   the last norm and product      {:7.1} microseconds", us);
     eprintln!("   together {:.2} ms a token", total / 1e3);
@@ -974,6 +974,70 @@ fn main() {
         let gpu = ornith_gpu::Ornith::load(&g, 2048, 1);
         eprintln!("[{} matrix products]", match (gpu.tensor, gpu.half) { (true, true) => "16-bit", (true, false) => "32-bit", _ => "the older" });
         gpu.bench_experts();
+        return;
+    }
+    if a.len() >= 4 && a[2] == "xchain" {
+        // writing with the head's guess read beside the true token (two positions a go), the guess taken back
+        // when wrong. KGPU_GUESS=0: no guessing, a token a go (the same words either way).
+        let g = Gguf::parse(map(&a[1])).expect("gguf");
+        let tk = tok::Tokenizer::load(&g).expect("tokenizer");
+        let ids = tk.encode(&ornith::prompt(&a[3]));
+        let n: usize = a.get(4).and_then(|v| v.parse().ok()).unwrap_or(200);
+        let guessing = std::env::var("KGPU_GUESS").map_or(true, |v| v != "0");
+        let gpu = ornith_gpu::Ornith::load(&g, (ids.len() + n + 8).next_multiple_of(4), 1);
+        gpu.toks(0)[..ids.len()].copy_from_slice(&ids);
+        let best = |l: &[f32]| kinfer_core::model::greedy(l);
+        let stop = |id: u32| Some(id) == tk.eos || tk.is_mark(id);
+        let last = ids.len() - 1;
+        let t0 = Instant::now();
+        if last > 0 {
+            gpu.batch(0, 0, 0, last, false);
+        }
+        gpu.run(|enc| gpu.token(enc, 0, last, last, true, false));
+        let read_s = t0.elapsed().as_secs_f64();
+        let t0 = Instant::now();
+        if guessing {
+            // the head reads the question too
+            gpu.head_batch(0, 0, ids.len());
+        }
+        let head_s = t0.elapsed().as_secs_f64();
+        let mut pos = ids.len();
+        let mut next = best(gpu.logits());
+        gpu.toks(0)[pos] = next;
+        let (mut bytes, mut made, mut pairs, mut kept) = (Vec::new(), 0usize, 0usize, 0usize);
+        let (mut undo, mut caught) = (false, false);
+        let t = Instant::now();
+        while made < n && !stop(next) {
+            tk.bytes(next, &mut bytes);
+            made += 1;
+            if !guessing {
+                gpu.run(|enc| gpu.token(enc, 0, pos, pos, true, false));
+                next = best(gpu.logits());
+                pos += 1;
+                gpu.toks(0)[pos] = next;
+                continue;
+            }
+            gpu.guess_pair(0, pos, undo, caught, false);
+            pairs += 1;
+            let (guess, first) = (gpu.toks(0)[pos + 1], best(gpu.logits_of(0)));
+            if first == guess && !stop(first) && made < n {
+                // right: the token after it comes with it
+                kept += 1;
+                tk.bytes(first, &mut bytes);
+                made += 1;
+                next = best(gpu.logits_of(1));
+                pos += 2;
+                (undo, caught) = (false, true);
+            } else {
+                next = first;
+                pos += 1;
+                (undo, caught) = (true, false);
+            }
+            gpu.toks(0)[pos] = next;
+        }
+        let s = t.elapsed().as_secs_f64();
+        println!("{}", String::from_utf8_lossy(&bytes));
+        eprintln!("   {} tokens in {:.2} s = {:.1} tok/s; {} goes of two, the guess right in {} ({:.1}%); the question of {} tokens read in {:.3} s, by the head in {:.3} s", made, s, made as f64 / s, pairs, kept, kept as f64 * 100.0 / pairs.max(1) as f64, ids.len(), read_s, head_s);
         return;
     }
     if a.len() >= 4 && a[2] == "rbench" {

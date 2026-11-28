@@ -80,6 +80,50 @@ struct Seat {
     /// after what the model is told before the conversation (the system's turn), and after the last request
     /// but for its last token. Each: how many tokens had been taken in.
     marks: [Option<usize>; 2],
+    /// how many of `seen` the head for guessing ahead has read (it has to read every token, in turn)
+    head_at: usize,
+    guessing: Guessing,
+    /// the conversation's words lie beyond the rows the head looks through for a guess (Chinese): it looks through all
+    wide: bool,
+}
+
+/// Whether a reply is being written with the head's guesses (two positions a go: see `Ornith::guess_pair`).
+/// A go of two is worth it when about two guesses in three are right; text that is not that easy to guess is
+/// written a token at a time, and guessing is tried again after a while, each failed try further off.
+#[derive(Clone, Copy)]
+struct Guessing {
+    /// the share of the last guesses that were right, the newest counting most
+    right: f32,
+    /// goes since guessing was (again) begun, and how many of them were right
+    goes: usize,
+    hits: usize,
+    /// tokens to write a token at a time before guessing is tried again; and how many it was last time
+    wait: usize,
+    waited: usize,
+}
+
+impl Default for Guessing {
+    fn default() -> Guessing {
+        Guessing { right: 0.8, goes: 0, hits: 0, wait: 0, waited: 0 }
+    }
+}
+
+impl Guessing {
+    fn went(&mut self, right: bool) {
+        self.right = 0.9 * self.right + if right { 0.1 } else { 0.0 };
+        self.goes += 1;
+        self.hits += right as usize;
+        // given up early when a try begins badly (half or fewer right of the first six), later when the share
+        // right has sunk under what a go of two needs (measured on the M3 Ultra: about two in three)
+        let poor = (self.goes == 6 && self.hits <= 3) || (self.goes >= 12 && self.right < 0.6);
+        if poor {
+            self.waited = (self.waited * 2).clamp(128, 1024);
+            *self = Guessing { wait: self.waited, waited: self.waited, ..Guessing::default() };
+        } else if self.goes == 64 {
+            // it has held: the next failure waits the short while again
+            self.waited = 0;
+        }
+    }
 }
 
 struct Engine<'a> {
@@ -88,6 +132,8 @@ struct Engine<'a> {
     seats: Vec<Seat>,
     count: u64,
     seed: u64,
+    /// replies are written with the head's guesses where they pay (the file has the head; KGPU_GUESS=0: never)
+    guess: bool,
 }
 
 fn now() -> String {
@@ -176,6 +222,10 @@ impl Engine<'_> {
                 (i, 0)
             }
         };
+        let s = &mut self.seats[i];
+        (s.head_at, s.guessing) = (s.head_at.min(same), Guessing::default());
+        // (the marks of the conversation's turns are the vocabulary's last rows: not counted)
+        s.wide = ids.iter().filter(|t| (65536..248000).contains(*t)).count() * 10 > ids.len();
         self.gpu.toks(i)[same..ids.len()].copy_from_slice(&ids[same..]);
         // where the system's turn ends (the conversation begins with it): a place worth going back to, since
         // many requests begin with the same one
@@ -234,9 +284,16 @@ impl Engine<'_> {
                 let (i, p) = rows[0];
                 let run = self.seats[i].run.as_ref().unwrap();
                 let k = 8.min(run.job.most - run.written.min(run.job.most)).min(ROOM.saturating_sub(p + 1));
-                if busy == 1 && !waiting && run.begun && run.job.temperature <= 0.0 && k >= 2 {
+                let alone = busy == 1 && !waiting && run.begun && k >= 2;
+                if alone && self.guess && self.seats[i].guessing.wait == 0 {
+                    self.pair(i);
+                } else if alone && run.job.temperature <= 0.0 {
+                    let w = &mut self.seats[i].guessing.wait;
+                    *w = w.saturating_sub(k);
                     self.chain(i, k);
                 } else {
+                    let w = &mut self.seats[i].guessing.wait;
+                    *w = w.saturating_sub(1);
                     self.gpu.run(|enc| self.gpu.token(enc, i, p, p, true, false));
                     let run = self.seats[i].run.as_mut().unwrap();
                     let nx = model::sample(self.gpu.logits(), run.job.temperature, run.job.top_p, &mut run.rng);
@@ -276,6 +333,35 @@ impl Engine<'_> {
         }
         self.gpu.toks(i)[run.feed + 1] = nx;
         run.feed += 1;
+    }
+
+    /// The only conversation there is, written with the head's guess: the token at `feed` and the head's guess
+    /// of the next are read in one go; if the token chosen to follow the first is the guess, the one after it
+    /// comes with it; if not (or the reply ends there), the guess is taken back. Every token is one the model
+    /// chose, by the one-token path's own arithmetic: the words are what they are without guessing.
+    fn pair(&mut self, i: usize) {
+        let p = self.seats[i].run.as_ref().unwrap().feed;
+        // the head catches up with what was written while it was not asked (all but the token before this
+        // one in a batch; that one, if it is the only one, goes with the guess)
+        let at = self.seats[i].head_at;
+        if at + 1 < p {
+            self.gpu.head_batch(i, at, p - at);
+        }
+        self.gpu.guess_pair(i, p, false, at + 1 == p, self.seats[i].wide);
+        self.seats[i].head_at = p + 1;
+        let guess = self.gpu.toks(i)[p + 1];
+        let run = self.seats[i].run.as_mut().unwrap();
+        let first = model::sample(self.gpu.logits_of(0), run.job.temperature, run.job.top_p, &mut run.rng);
+        self.took(i, first);
+        let right = first == guess && self.seats[i].run.is_some();
+        if right {
+            let run = self.seats[i].run.as_mut().unwrap();
+            let second = model::sample(self.gpu.logits_of(1), run.job.temperature, run.job.top_p, &mut run.rng);
+            self.took(i, second);
+        } else {
+            self.gpu.undo_last(i, p + 1);
+        }
+        self.seats[i].guessing.went(first == guess);
     }
 
     /// The only conversation there is, written without dice: the graphics processor writes `k` tokens, each
@@ -506,7 +592,8 @@ pub fn serve(path: &str, port: u16) {
         gpu.reset(i);
     }
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) | 1;
-    let mut e = Engine { gpu, tk, seats: (0..seats).map(|_| Seat::default()).collect(), count: 0, seed };
+    let guess = gpu.guesses() && std::env::var("KGPU_GUESS").map_or(true, |v| v != "0");
+    let mut e = Engine { gpu, tk, seats: (0..seats).map(|_| Seat::default()).collect(), count: 0, seed, guess };
     let listener = TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|err| panic!("port {port}: {err}"));
     let reads = match (e.gpu.tensor, e.gpu.half) {
         (true, true) => "questions read with 16-bit matrix products",
