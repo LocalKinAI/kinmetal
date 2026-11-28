@@ -623,12 +623,6 @@ MVR(mvr8, 8)
 kernel void nop_b(constant Bp &p [[buffer(0)]], uint i [[thread_position_in_grid]]) {
 }
 
-// x += h, number by number, for the batch's tokens (a layer's way out, when the product could not add it itself)
-kernel void add_b(constant Bp &p [[buffer(0)]], const device float *h [[buffer(1)]], device float *x [[buffer(2)]],
-                  uint i [[thread_position_in_grid]]) {
-    if (i < p.nt * p.d) x[i] += h[i];
-}
-
 // The picks put in the order of the experts, in three orders. `count_b`: how many tokens picked each expert.
 kernel void count_b(constant Bp &p [[buffer(0)]], const device uint *sel [[buffer(1)]], device atomic_uint *cnt [[buffer(2)]],
                     uint2 g [[thread_position_in_grid]]) {
@@ -827,13 +821,22 @@ kernel void embed_b(constant Bp &p [[buffer(0)]], const device uchar *W [[buffer
 }
 
 // h = x through a norm, token by token (a group of 1024 threads a token)
-kernel void norm_b(constant Bp &p [[buffer(0)]], const device float *x [[buffer(1)]], const device float *F [[buffer(2)]],
+// (flags 16: first x += h, a layer's way out added in)
+kernel void norm_b(constant Bp &p [[buffer(0)]], device float *x [[buffer(1)]], const device float *F [[buffer(2)]],
                    device float *h [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]],
                    ushort ti [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float part[32];
-    const device float *xv = x + tg.x * p.xs;
+    device float *xv = x + tg.x * p.xs;
     float ss = 0.0f;
-    for (uint k = i; k < p.d; k += 1024) ss += xv[k] * xv[k];
+    if (p.flags & 16) {
+        for (uint k = i; k < p.d; k += 1024) {
+            float v = xv[k] + h[tg.x * p.ys + k];
+            xv[k] = v;
+            ss += v * v;
+        }
+    } else {
+        for (uint k = i; k < p.d; k += 1024) ss += xv[k] * xv[k];
+    }
     ss = simd_sum(ss);
     if (ti == 0) part[sg] = ss;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -890,9 +893,32 @@ kernel void keep_b(constant Bp &p [[buffer(0)]], const device float *raw [[buffe
     hist[p.lbase + ((p.pos0 + t) % 3) * p.cd + c] = raw[t * p.cd + c];
 }
 
-// A state layer's heart for the batch: as `delta`, a row of a head's matrix to 32 threads, the tokens taken one
-// after another (the row stays in the threads' own registers between tokens).
-kernel void delta_b(constant Bp &p [[buffer(0)]], const device float4 *c4 [[buffer(1)]], const device float *c [[buffer(2)]],
+// A state layer's heart for the batch, in three orders. What is the same for every row of a head is worked out
+// once: `dprep_b`, a token's questions and keys made unit length where they lie (32 threads a vector); `dab_b`,
+// a token's fading and writing for each head, left where alpha and beta were. Then `delta_p`: as `delta`, a row
+// of a head's matrix to 32 threads, the tokens taken one after another (the row stays in the threads' own
+// registers between tokens, and only its own arithmetic stands between one token and the next).
+kernel void dprep_b(constant Bp &p [[buffer(0)]], device float4 *c4 [[buffer(1)]],
+                    uint3 tg [[threadgroup_position_in_grid]], ushort ti [[thread_index_in_simdgroup]]) {
+    uint j = tg.x, t = tg.y;
+    if (j >= 2 * p.nk || t >= p.nt) return;
+    uint at = t * (p.cd / 4) + (j * p.kd) / 4 + ti;
+    float4 v = c4[at];
+    if (j < p.nk) v *= 1.0f / sqrt(simd_sum(dot(v, v)) + p.eps) / sqrt(float(p.kd));
+    else v *= 1.0f / sqrt(simd_sum(dot(v, v)) + p.eps);
+    c4[at] = v;
+}
+
+kernel void dab_b(constant Bp &p [[buffer(0)]], device float *ab [[buffer(1)]], const device float *F [[buffer(2)]],
+                  uint2 g [[thread_position_in_grid]]) {
+    uint h = g.x, t = g.y;
+    if (h >= p.nv || t >= p.nt) return;
+    float al = ab[t * p.xs + h] + F[p.f1 + h];
+    ab[t * p.xs + h] = exp((al > 20.0f ? al : log(1.0f + exp(al))) * F[p.f0 + h]);
+    ab[t * p.xs + p.nv + h] = sigmoid(ab[t * p.xs + p.nv + h]);
+}
+
+kernel void delta_p(constant Bp &p [[buffer(0)]], const device float4 *c4 [[buffer(1)]], const device float *c [[buffer(2)]],
                     const device float *ab [[buffer(3)]], const device float *F [[buffer(4)]], device float4 *st [[buffer(5)]],
                     device float *o [[buffer(6)]],
                     uint3 tg [[threadgroup_position_in_grid]], ushort ti [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
@@ -901,17 +927,12 @@ kernel void delta_b(constant Bp &p [[buffer(0)]], const device float4 *c4 [[buff
     uint h = r / p.vd, i = r % p.vd, kh = h % p.nk;
     uint at = (p.lbase + (h * p.vd + i) * p.kd) / 4 + ti;
     float4 s = st[at];
-    float a = F[p.f0 + h], dt = F[p.f1 + h];
+    uint qo = (kh * p.kd) / 4 + ti, ko = ((p.nk + kh) * p.kd) / 4 + ti, vo = 2 * p.nk * p.kd + h * p.vd + i;
     for (uint t = 0; t < p.nt; t++) {
         uint cb = t * (p.cd / 4);
-        float4 q = c4[cb + (kh * p.kd) / 4 + ti], k = c4[cb + ((p.nk + kh) * p.kd) / 4 + ti];
-        q *= 1.0f / sqrt(simd_sum(dot(q, q)) + p.eps) / sqrt(float(p.kd));
-        k *= 1.0f / sqrt(simd_sum(dot(k, k)) + p.eps);
-        float al = ab[t * p.xs + h] + dt;
-        float decay = exp((al > 20.0f ? al : log(1.0f + exp(al))) * a);
-        float write = sigmoid(ab[t * p.xs + p.nv + h]);
-        s *= decay;
-        float d = (c[t * p.cd + 2 * p.nk * p.kd + h * p.vd + i] - simd_sum(dot(s, k))) * write;
+        float4 q = c4[cb + qo], k = c4[cb + ko];
+        s *= ab[t * p.xs + h];
+        float d = (c[t * p.cd + vo] - simd_sum(dot(s, k))) * ab[t * p.xs + p.nv + h];
         s += k * d;
         float out = simd_sum(dot(s, q));
         if (ti == 0) o[t * p.ys + r] = out;
@@ -1053,7 +1074,7 @@ kernel void attend_b(constant Bp &p [[buffer(0)]], const device float4 *qr [[buf
 kernel void attsm_b(constant Bp &p [[buffer(0)]], device float *scb [[buffer(1)]], uint3 tg [[threadgroup_position_in_grid]],
                     uint i [[thread_index_in_threadgroup]], ushort ti [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float part[32];
-    device float *s = scb + tg.x * p.xs;
+    device float *s = scb + tg.y * p.ys + tg.x * p.xs;
     uint n = p.pos0 + tg.x + 1;
     float m = -INFINITY;
     for (uint k = i; k < n; k += 1024) m = max(m, s[k] * p.scale);
@@ -1179,7 +1200,7 @@ kernel void down_b(constant Bp &p [[buffer(0)]], const device uchar *DE [[buffer
 }
 "#;
 
-pub const KERNELS: [&str; 41] = ["half_b", "gather_h", "silu_mul_xh", "silu_mul_sh", "count_b", "runs_b", "fill_b", "gather_b", "silu_mul_x", "silu_mul_s", "slotsum_x", "add_b", "nop_b", "delta_r", "norm_r", "mvr1", "mvr2", "mvr3", "mvr4", "mvr6", "mvr8", "attsm_b", "attgate_b", "tiles_b", "gemm", "clear_b", "group_b", "silu_mul_b", "slotsum_b", "embed_b", "norm_b", "conv_b", "keep_b", "delta_b", "normgate_b", "aprep_b", "attend_b", "shgate_b", "route2_b", "gateup_b", "down_b"];
+pub const KERNELS: [&str; 42] = ["dprep_b", "dab_b", "delta_p", "half_b", "gather_h", "silu_mul_xh", "silu_mul_sh", "count_b", "runs_b", "fill_b", "gather_b", "silu_mul_x", "silu_mul_s", "slotsum_x", "nop_b", "delta_r", "norm_r", "mvr1", "mvr2", "mvr3", "mvr4", "mvr6", "mvr8", "attsm_b", "attgate_b", "tiles_b", "gemm", "clear_b", "group_b", "silu_mul_b", "slotsum_b", "embed_b", "norm_b", "conv_b", "keep_b", "normgate_b", "aprep_b", "attend_b", "shgate_b", "route2_b", "gateup_b", "down_b"];
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -1299,6 +1320,11 @@ fn size(w: u64, h: u64) -> MTLSize {
 }
 
 impl Bufs {
+    /// Every one of them (to be kept ready for the graphics processor).
+    pub fn all(&self) -> Vec<&Buffer> {
+        vec![&self.x, &self.h, &self.raw, &self.conv, &self.z, &self.ab, &self.o, &self.y, &self.qg, &self.kv, &self.qr, &self.mixed, &self.sc, &self.rt, &self.sel, &self.sw, &self.act, &self.g, &self.u, &self.dout, &self.cnt, &self.list, &self.table, &self.base, &self.fill, &self.runs, &self.cover, &self.ent, &self.pos, &self.hx, &self.gx, &self.ux, &self.actx, &self.doutx, &self.hh, &self.yh, &self.mixedh, &self.acth, &self.hxh, &self.actxh, &self.turn, &self.ri, &self.logits]
+    }
+
     pub fn new(dev: &Device, o: &crate::ornith::Cfg, n_ctx: usize) -> Bufs {
         let shared = MTLResourceOptions::StorageModeShared;
         let room = |per: usize| dev.new_buffer((BATCH * per * 4) as u64 + 64, shared);
@@ -1326,7 +1352,7 @@ impl Bufs {
             kv: room(2 * o.n_kv * o.hd),
             qr: room(o.n_head * o.hd),
             mixed: room(o.n_head * o.hd),
-            sc: room(n_ctx),
+            sc: room(n_ctx * o.n_head),
             rt: room(RT),
             sel: room(16),
             sw: room(16),
@@ -1463,7 +1489,11 @@ impl Ornith {
             // (measured, a run of 8 / 16 / 32 / 64 / 128: M3 Ultra, 32-bit 2.8 / 3.6 / 5.2 / 8.8 / 17; M5 Max, 16-bit
             // 2.3 / 2.4 / 2.6 / 3.4 / 5.4. But every width is an order more, and an order takes a fifth of a
             // millisecond at the least: more than two widths lost what the better cover won.)
-            let (dw, dc): (&[f64], &[f64]) = if self.half { (&[64.0], &[3.4]) } else { (&[64.0, 32.0], &[8.8, 5.2]) };
+            // (With the orders worked on together a width more costs nothing: four on both machines. Measured,
+            // tok/s reading 474 and 1,602 tokens: M3 Ultra 64/32 1,590 and 2,130, 64/32/16/8 1,820 and 2,220;
+            // M5 Max 64 alone 3,040 and 4,270, 128/64/32/16 3,390 and 4,440.)
+            let four = crate::ornith_gpu::together() && !self.half;
+            let (dw, dc): (&[f64], &[f64]) = if self.half && crate::ornith_gpu::together() { (&[128.0, 64.0, 32.0, 16.0], &[5.4, 3.4, 2.6, 2.4]) } else if self.half { (&[64.0], &[3.4]) } else if four { (&[64.0, 32.0, 16.0, 8.0], &[8.8, 5.2, 3.6, 2.8]) } else { (&[64.0, 32.0], &[8.8, 5.2]) };
             let w: Vec<u64> = list("KGPU_LWS").unwrap_or(dw.to_vec()).iter().map(|x| *x as u64).collect();
             let cost = list("KGPU_LCOST").unwrap_or(dc.to_vec());
             assert!(!w.is_empty() && w.len() <= 4 && cost.len() >= w.len() && w.windows(2).all(|p| p[0] > p[1]) && w.iter().all(|x| [8, 16, 32, 64, 128].contains(x)), "widths: at most four of 128, 64, 32, 16, 8, widest first, and a cost for each");
@@ -1536,10 +1566,13 @@ impl Ornith {
         enc.set_compute_pipeline_state(&self.k["clear_b"]);
         enc.set_buffer(1, Some(&w.cnt), 0);
         enc.dispatch_threads(size(256, 1), size(64, 1));
+        crate::ornith_gpu::wall(enc);
         self.bset(enc, "count_b", b, &[(1, &w.sel), (2, &w.cnt)]);
         enc.dispatch_threads(size(c.n_used as u64, b.nt as u64), size(c.n_used as u64, 1));
+        crate::ornith_gpu::wall(enc);
         self.bset(enc, "runs_b", b, &[(1, &w.cnt), (2, &w.runs), (3, &w.base), (4, &w.fill), (5, &w.cover)]);
         enc.dispatch_thread_groups(size(1, 1), size(256, 1));
+        crate::ornith_gpu::wall(enc);
         self.bset(enc, "fill_b", b, &[(1, &w.sel), (2, &w.fill), (3, &w.base), (4, &w.ent), (5, &w.pos)]);
         enc.dispatch_threads(size(c.n_used as u64, b.nt as u64), size(c.n_used as u64, 1));
     }
@@ -1568,15 +1601,16 @@ impl Ornith {
         assert!((self.tensor || p.rows % 32 == 0) && p.cols % 32 == 0, "a matrix the batch product cannot cut into its squares");
         let xh = if self.half { self.twin(x) } else { None };
         if self.direct() && experts == 1 && p.flags & 2 == 0 && (!self.half || xh.is_some()) {
+            let half = self.half;
             let x = xh.unwrap_or(x);
             // as many vectors to a group as leaves the graphics processor enough groups to be busy with
             let tall = (p.rows as u64).div_ceil(64);
             let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
             // (measured: 64 on the M3 Ultra, 128 where the product is 16-bit, each only while it leaves ~200 groups)
             let enough = env("KGPU_G").unwrap_or(200);
-            let widths: &[u64] = if self.half { &[128, 64] } else { &[64] };
+            let widths: &[u64] = if half { &[128, 64] } else { &[64] };
             let nrb = env("KGPU_NRB").unwrap_or_else(|| widths.iter().copied().find(|n| tall * (p.nt as u64).div_ceil(*n) >= enough).unwrap_or(32));
-            let kernel = match (self.half, nrb) {
+            let kernel = match (half, nrb) {
                 (true, 128) => "gemm_d16_128", (true, 64) => "gemm_d16_64", (true, _) => "gemm_d16_32",
                 (false, 128) => "gemm_d32_128", (false, 64) => "gemm_d32_64", _ => "gemm_d32_32",
             };
@@ -1593,9 +1627,11 @@ impl Ornith {
         enc.dispatch_thread_groups(MTLSize { width: across, height: (p.rows as u64).div_ceil(tall), depth: 1 }, size(128, 1));
     }
 
-    fn norm_b(&self, enc: &ComputeCommandEncoderRef, b: &Bp, weights: u32) {
+    /// h = x through a norm; with `add`, x += h first (a layer's way out, left in h by its product).
+    fn norm_b(&self, enc: &ComputeCommandEncoderRef, b: &Bp, weights: u32, add: bool) {
         let (d, w) = (self.c.d as u32, &self.batch);
-        if b.flags & 8 != 0 && weights % 4 == 0 && std::env::var("KGPU_NORM_R").map_or(false, |v| v == "1") {
+        let b = &Bp { flags: b.flags | if add { 16 } else { 0 }, ..*b };
+        if !add && b.flags & 8 != 0 && weights % 4 == 0 && std::env::var("KGPU_NORM_R").map_or(false, |v| v == "1") {
             self.bset(enc, "norm_r", &Bp { f0: weights, xs: d, ys: d, ..*b }, &[(1, &w.x), (2, &self.f), (3, &w.h)]);
             self.brows(enc, b.nt as usize);
             return;
@@ -1652,7 +1688,7 @@ impl Ornith {
         enc.dispatch_threads(size(d as u64, ntu), size(64, 1));
         enc = seg.mark("embed_b");
         for l in &self.layers {
-            self.norm_b(enc, &b, l.norm1);
+            self.norm_b(enc, &b, l.norm1, false);
             enc = seg.mark("norm_b");
             if self.halve(enc, &w.h, nt * d) {
                 enc = seg.mark("half_b");
@@ -1660,29 +1696,42 @@ impl Ornith {
             if let (Some(qkv), Some(z), Some(alpha), Some(beta)) = (&l.qkv, &l.z, &l.alpha, &l.beta) {
                 let none = (0, 0, 0);
                 self.gemm(enc, &b, Some(qkv), none, (&w.h, d), (&w.raw, cd, 0), false);
-                enc = seg.mark("products");
-                self.gemm(enc, &b, Some(z), none, (&w.h, d), (&w.z, di, 0), false);
-                enc = seg.mark("products");
+                enc = seg.join("products");
                 self.gemm(enc, &b, Some(alpha), none, (&w.h, d), (&w.ab, 2 * c.v_heads, 0), false);
-                enc = seg.mark("products");
+                enc = seg.join("products");
                 self.gemm(enc, &b, Some(beta), none, (&w.h, d), (&w.ab, 2 * c.v_heads, c.v_heads), false);
                 enc = seg.mark("products");
                 let kept = Bp { lbase: (slot * self.hs + l.nth * 3 * cd) as u32, f0: l.conv, ..b };
                 self.bset(enc, "conv_b", &kept, &[(1, &w.raw), (2, &self.hist), (3, &self.f), (4, &w.conv), (5, &w.ri)]);
                 enc.dispatch_threads(size(cd as u64, ntu), size(64, 1));
                 enc = seg.mark("conv_b");
+                if !own {
+                    assert!(c.k_dim == 128);
+                    let p = Bp { f0: l.a, f1: l.dt, xs: 2 * c.v_heads as u32, ..b };
+                    self.bset(enc, "dprep_b", &p, &[(1, &w.conv)]);
+                    enc.dispatch_thread_groups(size(2 * c.k_heads as u64, ntu), size(32, 1));
+                    enc = seg.join("conv_b");
+                    self.bset(enc, "dab_b", &p, &[(1, &w.ab), (2, &self.f)]);
+                    enc.dispatch_threads(size(c.v_heads as u64, ntu), size(c.v_heads as u64, 1));
+                    enc = seg.mark("conv_b");
+                }
                 self.bset(enc, "keep_b", &kept, &[(1, &w.raw), (2, &self.hist), (3, &w.ri)]);
                 enc.dispatch_threads(size(cd as u64, if own { ntu } else { ntu.min(3) }), size(64, 1));
-                enc = seg.mark("keep_b");
+                // (the state's order neither reads nor writes what this one does)
+                enc = seg.join("keep_b");
                 let p = Bp { lbase: (slot * self.ss + l.nth * c.v_heads * c.v_dim * c.k_dim) as u32, f0: l.a, f1: l.dt, xs: 2 * c.v_heads as u32, ys: di as u32, ..b };
                 if own {
                     self.bset(enc, "delta_r", &p, &[(1, &w.conv), (2, &w.conv), (3, &w.ab), (4, &self.f), (5, &self.state), (6, &w.o), (7, &w.ri)]);
                     self.brows(enc, nt * c.v_heads * c.v_dim);
                 } else {
-                    self.bset(enc, "delta_b", &p, &[(1, &w.conv), (2, &w.conv), (3, &w.ab), (4, &self.f), (5, &self.state), (6, &w.o)]);
+                    self.bset(enc, "delta_p", &p, &[(1, &w.conv), (2, &w.conv), (3, &w.ab), (4, &self.f), (5, &self.state), (6, &w.o)]);
                     self.brows(enc, c.v_heads * c.v_dim);
                 }
-                enc = seg.mark("delta_b");
+                // z is wanted only after the state's order, which goes token by token and leaves the graphics
+                // processor room: z is worked out beside it
+                enc = seg.join("delta_b");
+                self.gemm(enc, &b, Some(z), none, (&w.h, d), (&w.z, di, 0), false);
+                enc = seg.mark("products");
                 self.bset(enc, "normgate_b", &Bp { f0: l.snorm, xs: di as u32, ..b }, &[(1, &w.o), (2, &w.z), (3, &self.f), (4, &w.y)]);
                 enc.dispatch_thread_groups(size(c.v_heads as u64, ntu), size(c.v_dim as u64, 1));
                 enc = seg.mark("normgate_b");
@@ -1692,9 +1741,6 @@ impl Ornith {
                 if self.direct() {
                     self.gemm(enc, &b, Some(&l.out), none, (&w.y, di), (&w.h, d, 0), false);
                     enc = seg.mark("products");
-                    self.bset(enc, "add_b", &b, &[(1, &w.h), (2, &w.x)]);
-                    enc.dispatch_threads(size((nt * d) as u64, 1), size(64, 1));
-                    enc = seg.mark("add_b");
                 } else {
                     self.gemm(enc, &b, Some(&l.out), none, (&w.y, di), (&w.x, d, 0), true);
                     enc = seg.mark("products");
@@ -1703,9 +1749,9 @@ impl Ornith {
                 let (q, k, v) = (l.q.as_ref().unwrap(), l.k.as_ref().unwrap(), l.v.as_ref().unwrap());
                 let (none, qgs, kvs, hs) = ((0, 0, 0), c.n_head * 2 * c.hd, 2 * c.n_kv * c.hd, c.n_head * c.hd);
                 self.gemm(enc, &b, Some(q), none, (&w.h, d), (&w.qg, qgs, 0), false);
-                enc = seg.mark("products");
+                enc = seg.join("products");
                 self.gemm(enc, &b, Some(k), none, (&w.h, d), (&w.kv, kvs, 0), false);
-                enc = seg.mark("products");
+                enc = seg.join("products");
                 self.gemm(enc, &b, Some(v), none, (&w.h, d), (&w.kv, kvs, c.n_kv * c.hd), false);
                 enc = seg.mark("products");
                 let at = Bp { lbase: (slot * self.ks + l.nth * c.n_kv * self.n_ctx * c.hd) as u32, f0: l.qn, f1: l.kn, ..b };
@@ -1716,18 +1762,24 @@ impl Ornith {
                     // Many tokens: a head's scores for all of them are one product (keys x questions), their
                     // mixing another (shares x values), with the shares made between the two. Keys past a token's
                     // own position are worked out and then given no share.
+                    // Every head has its own stretch of the scores (BATCH tokens' worth), so the heads' orders
+                    // do not wait for each other.
                     let seen = (pos0 + nt).next_multiple_of(32);
+                    let per = BATCH * self.n_ctx;
+                    assert!(c.n_head * per <= u32::MAX as usize);
+                    let kv = |h: usize| at.lbase + ((h / (c.n_head / c.n_kv)) * self.n_ctx * c.hd) as u32;
                     for h in 0..c.n_head {
-                        let kv = at.lbase + ((h / (c.n_head / c.n_kv)) * self.n_ctx * c.hd) as u32;
-                        let p = Bp { ty: 2, rows: seen as u32, cols: c.hd as u32, wbase: kv, xs: hs as u32, xoff: (h * c.hd) as u32, ys: self.n_ctx as u32, ..b };
+                        let p = Bp { ty: 2, rows: seen as u32, cols: c.hd as u32, wbase: kv(h), xs: hs as u32, xoff: (h * c.hd) as u32, ys: self.n_ctx as u32, yoff: (h * per) as u32, ..b };
                         self.gemm_go(enc, &p, &self.keys, &self.keys, &w.qr, &w.sc, 1);
-                        enc = seg.mark("attention's products");
-                        self.bset(enc, "attsm_b", &Bp { xs: self.n_ctx as u32, cols: seen as u32, ..b }, &[(1, &w.sc)]);
-                        enc.dispatch_thread_groups(size(ntu, 1), size(1024, 1));
-                        enc = seg.mark("attsm_b");
-                        let p = Bp { ty: 3, rows: c.hd as u32, cols: seen as u32, wbase: kv, padz: c.hd as u32, xs: self.n_ctx as u32, ys: hs as u32, yoff: (h * c.hd) as u32, ..b };
+                        enc = if h + 1 < c.n_head { seg.join("attention's products") } else { seg.mark("attention's products") };
+                    }
+                    self.bset(enc, "attsm_b", &Bp { xs: self.n_ctx as u32, ys: per as u32, cols: seen as u32, ..b }, &[(1, &w.sc)]);
+                    enc.dispatch_thread_groups(size(ntu, c.n_head as u64), size(1024, 1));
+                    enc = seg.mark("attsm_b");
+                    for h in 0..c.n_head {
+                        let p = Bp { ty: 3, rows: c.hd as u32, cols: seen as u32, wbase: kv(h), padz: c.hd as u32, xs: self.n_ctx as u32, xoff: (h * per) as u32, ys: hs as u32, yoff: (h * c.hd) as u32, ..b };
                         self.gemm_go(enc, &p, &self.vals, &self.vals, &w.sc, &w.mixed, 1);
-                        enc = seg.mark("attention's products");
+                        enc = if h + 1 < c.n_head { seg.join("attention's products") } else { seg.mark("attention's products") };
                     }
                     self.bset(enc, "attgate_b", &b, &[(1, &w.mixed), (2, &w.qg)]);
                     enc.dispatch_threads(size(hs as u64, ntu), size(64, 1));
@@ -1743,25 +1795,33 @@ impl Ornith {
                 if self.direct() {
                     self.gemm(enc, &b, Some(&l.out), none, (&w.mixed, hs), (&w.h, d, 0), false);
                     enc = seg.mark("products");
-                    self.bset(enc, "add_b", &b, &[(1, &w.h), (2, &w.x)]);
-                    enc.dispatch_threads(size((nt * d) as u64, 1), size(64, 1));
-                    enc = seg.mark("add_b");
                 } else {
                     self.gemm(enc, &b, Some(&l.out), none, (&w.mixed, hs), (&w.x, d, 0), true);
                     enc = seg.mark("products");
                 }
             }
             // the feed-forward
-            self.norm_b(enc, &b, l.norm2);
+            // (where the way out was left in h, it is added to x here)
+            self.norm_b(enc, &b, l.norm2, self.direct());
             enc = seg.mark("norm_b");
             if self.halve(enc, &w.h, nt * d) {
                 enc = seg.mark("half_b");
             }
+            let early = grouped && self.direct();
             self.gemm(enc, &b, None, (l.router, c.n_exp, d), (&w.h, d), (&w.rt, RT, 0), false);
-            enc = seg.mark("products");
+            enc = seg.join("products");
             self.bset(enc, "shgate_b", &Bp { f1: l.shgate, ys: RT as u32, ..b }, &[(1, &self.f), (2, &w.h), (3, &w.rt)]);
             self.brows(enc, nt);
-            enc = seg.mark("shgate_b");
+            if early {
+                let (ff, per) = (c.ff_exp, (c.n_used + 1) * c.ff_exp);
+                enc = seg.join("shgate_b");
+                self.gemm_x(enc, &b, &l.gs, ff, false, (&w.h, d, 0), (&w.g, per, ff));
+                enc = seg.join("experts: gate, shared");
+                self.gemm_x(enc, &b, &l.us, ff, false, (&w.h, d, 0), (&w.u, per, ff));
+                enc = seg.mark("experts: up, shared");
+            } else {
+                enc = seg.mark("shgate_b");
+            }
             self.bset(enc, "route2_b", &Bp { xs: RT as u32, ..b }, &[(1, &w.rt), (2, &w.sel), (3, &w.sw)]);
             enc.dispatch_thread_groups(size(ntu, 1), size(1024, 1));
             enc = seg.mark("route2_b");
@@ -1774,21 +1834,18 @@ impl Ornith {
                 self.gather(enc, &b);
                 enc = seg.mark("gather_b");
                 self.listed(enc, &b, &l.ge, ff, (&w.hx, d), (&w.gx, ff));
-                enc = seg.mark("experts: gate, listed");
+                enc = seg.join("experts: gate, listed");
                 self.listed(enc, &b, &l.ue, ff, (&w.hx, d), (&w.ux, ff));
                 enc = seg.mark("experts: up, listed");
-                self.gemm_x(enc, &b, &l.gs, ff, false, (&w.h, d, 0), (&w.g, per, ff));
-                enc = seg.mark("experts: gate, shared");
-                self.gemm_x(enc, &b, &l.us, ff, false, (&w.h, d, 0), (&w.u, per, ff));
-                enc = seg.mark("experts: up, shared");
                 let (kx, ks, ax, a_s) = if self.half { ("silu_mul_xh", "silu_mul_sh", &w.actxh, &w.acth) } else { ("silu_mul_x", "silu_mul_s", &w.actx, &w.act) };
                 self.bset(enc, kx, &b, &[(1, &w.gx), (2, &w.ux), (3, ax)]);
                 enc.dispatch_threads(size(picks * ff as u64, 1), size(64, 1));
+                enc = seg.join("silu_mul_b");
                 self.bset(enc, ks, &b, &[(1, &w.g), (2, &w.u), (3, a_s)]);
                 enc.dispatch_threads(size(ff as u64, ntu), size(64, 1));
                 enc = seg.mark("silu_mul_b");
                 self.listed(enc, &b, &l.de, d, (&w.actx, ff), (&w.doutx, d));
-                enc = seg.mark("experts: down, listed");
+                enc = seg.join("experts: down, listed");
                 self.gemm_x(enc, &b, &l.ds, d, false, (&w.act, per, ff), (&w.dout, (c.n_used + 1) * d, d));
                 enc = seg.mark("experts: down, shared");
                 self.bset(enc, "slotsum_x", &Bp { ys: RT as u32, ..b }, &[(1, &w.dout), (2, &w.sw), (3, &w.rt), (4, &w.x), (5, &w.doutx), (6, &w.pos)]);
@@ -1853,7 +1910,7 @@ impl Ornith {
         }
         if own {
             // what may follow each conversation's token
-            self.norm_b(enc, &b, self.out_norm);
+            self.norm_b(enc, &b, self.out_norm, false);
             enc = seg.mark("norm_b");
             self.gemm(enc, &b, Some(&self.output), (0, 0, 0), (&w.h, d), (&w.logits, c.n_vocab, 0), false);
             enc = seg.mark("products");
@@ -1874,8 +1931,9 @@ struct Seg<'a> {
 
 impl<'a> Seg<'a> {
     fn new(queue: &'a CommandQueue, prof: bool) -> Seg<'a> {
+        crate::ornith_gpu::used();
         let cb = queue.new_command_buffer();
-        Seg { queue, cb, enc: cb.new_compute_command_encoder(), times: prof.then(Vec::new), t: std::time::Instant::now() }
+        Seg { queue, cb, enc: crate::ornith_gpu::encoder(cb), times: prof.then(Vec::new), t: std::time::Instant::now() }
     }
 
     fn send(&self) {
@@ -1885,14 +1943,23 @@ impl<'a> Seg<'a> {
         assert!(self.cb.status() == MTLCommandBufferStatus::Completed, "the graphics processor did not finish its orders");
     }
 
+    /// An order has been written that the next one does not wait for: neither reads what the other writes.
+    fn join(&mut self, name: &'static str) -> &'a ComputeCommandEncoderRef {
+        if self.times.is_some() {
+            return self.mark(name);
+        }
+        self.enc
+    }
+
     /// An order has been written; where the next one is to be written.
     fn mark(&mut self, name: &'static str) -> &'a ComputeCommandEncoderRef {
+        crate::ornith_gpu::wall(self.enc);
         if self.times.is_some() {
             self.send();
             let s = self.t.elapsed().as_secs_f64();
             self.times.as_mut().unwrap().push((name, s));
             self.cb = self.queue.new_command_buffer();
-            self.enc = self.cb.new_compute_command_encoder();
+            self.enc = crate::ornith_gpu::encoder(self.cb);
             self.t = std::time::Instant::now();
         }
         self.enc

@@ -618,6 +618,91 @@ fn size(n: u64) -> MTLSize {
     MTLSize { width: n, height: 1, depth: 1 }
 }
 
+/// The engine's buffers kept in the graphics processor's hands between requests. Left unused for a second or
+/// so, macOS takes their memory out of its hands, and the next order waits until all of it is handed over
+/// again: a fifth of a second for these 20 GiB (measured on the M3 Ultra: a question of 474 tokens read in
+/// 0.46 s after a rest of four seconds, in 0.26 s without the rest). As llama.cpp has it: the buffers are put
+/// in a residency set, and a thread asks for the set again ten times a second for as long as the engine was
+/// used in the last three minutes (KGPU_KEEP=seconds, 0: never; KGPU_BEAT=milliseconds between askings:
+/// llama.cpp's 5 and 100 and 500 read the same after a rest, 0.27-0.29 s).
+struct Kept(*mut objc::runtime::Object);
+// SAFETY: a residency set may be asked for from any thread
+unsafe impl Send for Kept {}
+
+static USED_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// The engine is being used now (its buffers are kept ready from now on, see `Kept`).
+pub fn used() {
+    USED_MS.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn keep_ready(dev: &Device, bufs: &[&Buffer]) {
+    use foreign_types::ForeignType;
+    use objc::{msg_send, runtime::Object, sel, sel_impl};
+    let env = |name: &str, or: f64| std::env::var(name).ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(or);
+    let (keep, beat) = (env("KGPU_KEEP", 180.0), env("KGPU_BEAT", 100.0).max(1.0));
+    // (the class is there from macOS 15 on)
+    let Some(class) = objc::runtime::Class::get("MTLResidencySetDescriptor") else { return };
+    if keep <= 0.0 {
+        return;
+    }
+    // SAFETY: Metal's own messages, each with the arguments its header gives it
+    unsafe {
+        let desc: *mut Object = msg_send![class, new];
+        let _: () = msg_send![desc, setInitialCapacity: bufs.len() as u64];
+        let mut err: *mut Object = std::ptr::null_mut();
+        let set: *mut Object = msg_send![dev.as_ptr() as *mut Object, newResidencySetWithDescriptor: desc error: &mut err];
+        let _: () = msg_send![desc, release];
+        if set.is_null() || !err.is_null() {
+            eprintln!("kgpu: no residency set: the first question after a rest will wait for the memory");
+            return;
+        }
+        for b in bufs {
+            let _: () = msg_send![set, addAllocation: b.as_ptr() as *mut Object];
+        }
+        let _: () = msg_send![set, commit];
+        let _: () = msg_send![set, requestResidency];
+        used();
+        let kept = Kept(set);
+        std::thread::spawn(move || {
+            let kept = kept;
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs_f64(beat / 1e3));
+                if (now_ms().saturating_sub(USED_MS.load(std::sync::atomic::Ordering::Relaxed)) as f64) < keep * 1e3 {
+                    let _: () = msg_send![kept.0, requestResidency];
+                }
+            }
+        });
+    }
+}
+
+/// Whether the graphics processor may work on several orders of a batch at once (KGPU_CONC=0: one after another,
+/// as before). Then a wall stands between any two of which one reads what the other writes. For reading a
+/// question and for a few conversations writing together; a token written by itself goes as before.
+pub fn together() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("KGPU_CONC").map_or(true, |v| v != "0"))
+}
+
+/// Where a command buffer's orders are written.
+pub fn encoder(cb: &CommandBufferRef) -> &ComputeCommandEncoderRef {
+    if together() { cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent) } else { cb.new_compute_command_encoder() }
+}
+
+/// The orders written after this wait for those written before it.
+pub fn wall(enc: &ComputeCommandEncoderRef) {
+    if together() {
+        use objc::{sel, sel_impl};
+        // SAFETY: a compute encoder's own message; 1 = the buffers
+        unsafe { let _: () = objc::msg_send![enc, memoryBarrierWithScope: 1u64]; }
+    }
+}
+
 impl Ornith {
     /// `slots`: how many conversations it can keep at once (each has its own state, keys and values, and tokens).
     pub fn load(g: &Gguf, n_ctx: usize, slots: usize) -> Ornith {
@@ -732,7 +817,7 @@ impl Ornith {
         let room = |n: usize| dev.new_buffer((n * 4).next_multiple_of(16) as u64 + 64, shared);
         let f = dev.new_buffer_with_data(fl.as_ptr() as *const _, (fl.len() * 4) as u64, shared);
         let env = |name: &str, or: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
-        Ornith {
+        let o = Ornith {
             queue: dev.new_command_queue(),
             k,
             embd,
@@ -776,7 +861,20 @@ impl Ornith {
             n_ctx,
             bytes,
             c,
+        };
+        keep_ready(&dev, &o.buffers());
+        o
+    }
+
+    /// Every buffer the engine's orders read or write.
+    fn buffers(&self) -> Vec<&Buffer> {
+        let mut all = vec![&self.embd.buf, &self.output.buf, &self.f, &self.x, &self.h, &self.hist, &self.state, &self.hist_was, &self.state_was, &self.qkvc, &self.z, &self.ab, &self.o, &self.y, &self.qg, &self.kv, &self.qr, &self.keys, &self.vals, &self.mixed, &self.rt, &self.sel, &self.sw, &self.act, &self.logits, &self.tok];
+        for l in &self.layers {
+            all.extend([&l.qkv, &l.z, &l.alpha, &l.beta, &l.q, &l.k, &l.v].into_iter().flatten().map(|w| &w.buf));
+            all.extend([&l.out, &l.ge, &l.ue, &l.de, &l.gs, &l.us, &l.ds].map(|w| &w.buf));
         }
+        all.extend(self.batch.all());
+        all
     }
 
     fn base(&self, pos: usize) -> R {
@@ -1014,12 +1112,15 @@ impl Ornith {
     /// take in tokens that turn out not to belong to the conversation (the graphics processor writing on past
     /// the reply's end), `restore` puts the engine back where it was before them.
     pub fn run_kept(&self, slot: usize, f: impl FnOnce(&ComputeCommandEncoderRef)) {
+        used();
         objc::rc::autoreleasepool(|| {
             let cb = self.queue.new_command_buffer();
             let blit = cb.new_blit_command_encoder();
             blit.copy_from_buffer(&self.hist, (slot * self.hs * 4) as u64, &self.hist_was, 0, (self.hs * 4) as u64);
             blit.copy_from_buffer(&self.state, (slot * self.ss * 4) as u64, &self.state_was, 0, (self.ss * 4) as u64);
             blit.end_encoding();
+            // (a token written by itself: every order waits for the one before, so `encoder` has nothing to
+            // give it, and its walls cost three in a hundred)
             let enc = cb.new_compute_command_encoder();
             f(enc);
             enc.end_encoding();
@@ -1044,8 +1145,11 @@ impl Ornith {
 
     /// Orders written by `f`, sent, and waited for.
     pub fn run(&self, f: impl FnOnce(&ComputeCommandEncoderRef)) {
+        used();
         objc::rc::autoreleasepool(|| {
             let cb = self.queue.new_command_buffer();
+            // (a token written by itself: every order waits for the one before, so `encoder` has nothing to
+            // give it, and its walls cost three in a hundred)
             let enc = cb.new_compute_command_encoder();
             f(enc);
             enc.end_encoding();

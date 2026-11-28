@@ -976,6 +976,36 @@ fn main() {
         gpu.bench_experts();
         return;
     }
+    if a.len() >= 4 && a[2] == "rbench" {
+        // a question read in batches as the server reads it, several times over from nothing (timing only)
+        let g = Gguf::parse(map(&a[1])).expect("gguf");
+        let tk = tok::Tokenizer::load(&g).expect("tokenizer");
+        let ids = tk.encode(&ornith::prompt(&a[3]));
+        let gpu = ornith_gpu::Ornith::load(&g, 2048, 1);
+        let c = &gpu.c;
+        eprintln!("[{} matrix products; layers {}, d {}, experts {} of {}, each {} wide; state {} wide; heads {} of {}]", match (gpu.tensor, gpu.half) { (true, true) => "16-bit", (true, false) => "32-bit", _ => "the older" }, c.n_layer, c.d, c.n_used, c.n_exp, c.ff_exp, c.d_inner, c.n_head, c.hd);
+        gpu.toks(0)[..ids.len()].copy_from_slice(&ids);
+        let last = ids.len() - 1;
+        let times = a.get(4).and_then(|v| v.parse().ok()).unwrap_or(6);
+        let mut all = vec![];
+        let rest = std::env::var("KGPU_REST").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+        for _ in 0..times {
+            gpu.reset(0);
+            // (KGPU_REST=seconds: a rest before every read, as a question asked after a pause finds the machine)
+            std::thread::sleep(std::time::Duration::from_secs_f64(rest));
+            let t = Instant::now();
+            let mut at = 0;
+            while at < last {
+                let n = (last - at).min(ornith_batch::batch_max());
+                gpu.batch(0, at, at, n, false);
+                at += n;
+            }
+            all.push(t.elapsed().as_secs_f64());
+        }
+        let best = all[1..].iter().cloned().fold(f64::MAX, f64::min);
+        eprintln!("{} tokens read {} times: {} ms; the best after the first {:.1} ms = {:.0} tok/s", last, times, all.iter().map(|s| format!("{:.1}", s * 1e3)).collect::<Vec<_>>().join(", "), best * 1e3, last as f64 / best);
+        return;
+    }
     if a.len() >= 4 && a[2] == "oprofb" {
         // a question read in batches, every order sent by itself and timed
         let g = Gguf::parse(map(&a[1])).expect("gguf");
