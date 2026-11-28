@@ -619,6 +619,11 @@ pub(crate) fn map(path: &str) -> &'static [u8] {
     // SAFETY: a private, read-only view of a file that is open; it is never unmapped (the program ends first)
     let p = unsafe { mmap(std::ptr::null_mut(), len, 1, 2, f.as_raw_fd(), 0) };
     assert!(p as isize != -1, "the model could not be mapped");
+    extern "C" {
+        fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
+    }
+    // SAFETY: advice about the view just made (3: it will all be needed, so the system may read ahead)
+    unsafe { madvise(p, len, 3) };
     // SAFETY: the view is `len` bytes and lasts as long as the program
     unsafe { std::slice::from_raw_parts(p as *const u8, len) }
 }

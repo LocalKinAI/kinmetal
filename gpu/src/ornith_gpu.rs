@@ -533,6 +533,9 @@ struct R {
 /// A tensor of weights on the graphics processor.
 pub(crate) struct Wt {
     pub(crate) buf: Buffer,
+    /// where the tensor begins in its buffer, in bytes: a 4-bit tensor is read where the file lies in memory,
+    /// from the page it begins in on (an order that reads weights is given this place: `Ornith::at`)
+    pub(crate) off: u64,
     /// 0: 4 bits, 1: 6 bits
     pub(crate) ty: u32,
     pub(crate) rows: usize,
@@ -586,6 +589,8 @@ pub const MARKS: usize = 2;
 pub struct Ornith {
     pub c: Cfg,
     pub n_ctx: usize,
+    /// positions there is room for in all (conversations x tokens each, as loaded): see `relay`
+    pub total: usize,
     pub(crate) queue: CommandQueue,
     pub(crate) k: HashMap<&'static str, ComputePipelineState>,
     pub(crate) embd: Wt,
@@ -674,6 +679,17 @@ pub fn used() {
     USED_MS.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The machine's memory, in bytes (0 if it does not say).
+pub fn memory() -> u64 {
+    extern "C" {
+        fn sysctlbyname(name: *const std::ffi::c_char, old: *mut std::ffi::c_void, oldlen: *mut usize, new: *mut std::ffi::c_void, newlen: usize) -> i32;
+    }
+    let (mut n, mut len) = (0u64, 8usize);
+    // SAFETY: a name that ends in a zero, and room for the eight bytes the system writes
+    let rc = unsafe { sysctlbyname(c"hw.memsize".as_ptr(), &mut n as *mut u64 as *mut _, &mut len, std::ptr::null_mut(), 0) };
+    if rc == 0 { n } else { 0 }
+}
+
 fn keep_ready(dev: &Device, bufs: &[&Buffer]) {
     use foreign_types::ForeignType;
     use objc::{msg_send, runtime::Object, sel, sel_impl};
@@ -698,12 +714,17 @@ fn keep_ready(dev: &Device, bufs: &[&Buffer]) {
         for b in bufs {
             let _: () = msg_send![set, addAllocation: b.as_ptr() as *mut Object];
         }
-        let _: () = msg_send![set, commit];
-        let _: () = msg_send![set, requestResidency];
         used();
         let kept = Kept(set);
         std::thread::spawn(move || {
             let kept = kept;
+            // (the first asking here too: for weights read where the file lies it takes seconds, and the
+            // first request need not wait for it: what it reads is brought in as it reads)
+            let _: () = msg_send![kept.0, commit];
+            let _: () = msg_send![kept.0, requestResidency];
+            if std::env::var("KGPU_WHY").is_ok() {
+                eprintln!("kinmetal: memory kept ready");
+            }
             loop {
                 std::thread::sleep(std::time::Duration::from_secs_f64(beat / 1e3));
                 if (now_ms().saturating_sub(USED_MS.load(std::sync::atomic::Ordering::Relaxed)) as f64) < keep * 1e3 {
@@ -743,6 +764,13 @@ impl Ornith {
         // product): a conversation's room is a whole number of those, or the last ones would be written past it.
         let n_ctx = n_ctx.next_multiple_of(64);
         let c = Cfg::read(g);
+        // (KGPU_WHY: how long each part of getting ready takes)
+        let (began, why) = (std::time::Instant::now(), std::env::var("KGPU_WHY").is_ok());
+        let said = |what: &str| {
+            if why {
+                eprintln!("kinmetal: {:6.2} s  {what}", began.elapsed().as_secs_f64());
+            }
+        };
         assert!(c.k_dim == 128 && c.v_dim % 32 == 0 && c.v_dim <= 1024 && c.hd % 32 == 0 && 1024 % c.hd == 0 && c.n_exp == 256 && c.n_used <= 16 && c.d % 256 == 0 && c.ff_exp % 256 == 0 && c.d_conv == 4 && n_ctx <= 131072, "sizes this build cannot run");
         let dev = Device::system_default().expect("no graphics processor");
         let src = format!("#include <metal_simdgroup_matrix>\n{}\n{}", SRC, crate::ornith_batch::SRC);
@@ -770,28 +798,60 @@ impl Ornith {
         for name in crate::ornith_batch::KERNELS {
             k.insert(name, dev.new_compute_pipeline_state_with_function(&lib.get_function(name, None).unwrap()).unwrap());
         }
+        said("the graphics processor's program built");
         let shared = MTLResourceOptions::StorageModeShared;
         let mut bytes = 0usize;
+        extern "C" {
+            fn getpagesize() -> i32;
+        }
+        // SAFETY: a call that takes nothing and gives the size of a page
+        let page = unsafe { getpagesize() } as usize;
+        let copy = std::env::var("KGPU_COPY").map_or(false, |v| v == "1");
+        let workers = std::thread::available_parallelism().map_or(8, |n| n.get()).min(16);
         // a tensor of weights as the graphics processor reads it: the file's bytes (a 6-bit block given 2 more)
         let mut wt = |name: &str| -> Wt {
             let t: &Tensor = g.tensor(name).unwrap_or_else(|| panic!("no {name} in the file"));
             let (cols, rows) = (t.dims[0], t.dims[1..].iter().product::<usize>());
+            let mut off = 0u64;
             let buf = match t.ty {
+                // Read where the file lies in memory, nothing copied: the pages are the system's own copy of
+                // the file, there at once when the file was read lately, and still the file's when this
+                // program has gone (KGPU_COPY=1: a copy of our own, as before).
+                gguf::Q4_K if !copy => {
+                    let at = t.data.as_ptr() as usize;
+                    let first = at & !(page - 1);
+                    let len = (at - first + t.data.len()).next_multiple_of(page);
+                    let b = dev.new_buffer_with_bytes_no_copy(first as *const _, len as u64, shared, None);
+                    if b.length() == len as u64 {
+                        off = (at - first) as u64;
+                        b
+                    } else {
+                        dev.new_buffer_with_data(t.data.as_ptr() as *const _, t.data.len() as u64, shared)
+                    }
+                }
                 gguf::Q4_K => dev.new_buffer_with_data(t.data.as_ptr() as *const _, t.data.len() as u64, shared),
                 gguf::Q6_K => {
                     let blocks = t.data.len() / 210;
                     let b = dev.new_buffer((blocks * 212) as u64, shared);
                     // SAFETY: the buffer was made this long just above
                     let into = unsafe { std::slice::from_raw_parts_mut(b.contents() as *mut u8, blocks * 212) };
-                    for (i, blk) in t.data.chunks_exact(210).enumerate() {
-                        into[i * 212..i * 212 + 210].copy_from_slice(blk);
-                    }
+                    // (shared out among the processors: a quarter of the file is 6 bits)
+                    let per = blocks.div_ceil(workers).max(1);
+                    std::thread::scope(|s| {
+                        for (dst, src) in into.chunks_mut(per * 212).zip(t.data.chunks(per * 210)) {
+                            s.spawn(move || {
+                                for (d, blk) in dst.chunks_exact_mut(212).zip(src.chunks_exact(210)) {
+                                    d[..210].copy_from_slice(blk);
+                                }
+                            });
+                        }
+                    });
                     b
                 }
                 _ => panic!("{name} is neither 4 nor 6 bits"),
             };
             bytes += t.data.len();
-            Wt { buf, ty: if t.ty == gguf::Q4_K { 0 } else { 1 }, rows, cols }
+            Wt { buf, off, ty: if t.ty == gguf::Q4_K { 0 } else { 1 }, rows, cols }
         };
         // every float of the model in one buffer, each tensor beginning on a multiple of four
         let mut fl: Vec<f32> = Vec::new();
@@ -851,6 +911,7 @@ impl Ornith {
             Nextn { eh: wt(&n("eh_proj")), enorm: ft(&n("enorm")), hnorm: ft(&n("hnorm")), head_norm: ft(&n("shared_head_norm")) }
         });
         let out_norm = ft("output_norm.weight");
+        said("weights in their buffers");
         let (embd, output) = (wt("token_embd.weight"), wt("output.weight"));
         assert!(embd.ty == 0, "the token matrix is not 4 bits");
         let room = |n: usize| dev.new_buffer((n * 4).next_multiple_of(16) as u64 + 64, shared);
@@ -904,21 +965,31 @@ impl Ornith {
             eh: room(2 * c.d),
             hid: room(slots * (n_ctx + 1) * c.d),
             n_ctx,
+            total: slots * n_ctx,
             bytes,
             c,
         };
+        said("working buffers made");
         keep_ready(&dev, &o.buffers());
+        said("memory asked to be kept ready");
         o
     }
 
     /// Every buffer the engine's orders read or write.
     fn buffers(&self) -> Vec<&Buffer> {
-        let mut all = vec![&self.embd.buf, &self.output.buf, &self.f, &self.x, &self.h, &self.hist, &self.state, &self.hist_was, &self.state_was, &self.qkvc, &self.z, &self.ab, &self.o, &self.y, &self.qg, &self.kv, &self.qr, &self.keys, &self.vals, &self.mixed, &self.rt, &self.sel, &self.sw, &self.act, &self.logits, &self.tok];
+        let mut all = vec![&self.embd.buf, &self.output.buf, &self.f, &self.x, &self.h, &self.hist, &self.state, &self.hist_was, &self.state_was, &self.qkvc, &self.z, &self.ab, &self.o, &self.y, &self.qg, &self.kv, &self.qr, &self.mixed, &self.rt, &self.sel, &self.sw, &self.act, &self.logits, &self.tok];
         for l in &self.layers {
             all.extend([&l.qkv, &l.z, &l.alpha, &l.beta, &l.q, &l.k, &l.v].into_iter().flatten().map(|w| &w.buf));
             all.extend([&l.out, &l.ge, &l.ue, &l.de, &l.gs, &l.us, &l.ds].map(|w| &w.buf));
         }
-        all.extend([&self.eh, &self.hid]);
+        all.extend([&self.eh]);
+        // What a conversation keeps position by position (keys, values, the hidden rows the head reads) is kept
+        // resident with the rest. Left out, it saves nothing while the engine works (an order that uses a
+        // buffer has all of it brought in), and the first question after a rest is read 0.1 s later: on an
+        // M5 Max a 527-token one at 1,890 tokens a second against 2,800 (KGPU_KEEP_ALL=0: left out).
+        if std::env::var("KGPU_KEEP_ALL").map_or(true, |v| v != "0") {
+            all.extend([&self.keys, &self.vals, &self.hid]);
+        }
         all.extend(self.nextn.iter().map(|n| &n.eh.buf));
         all.extend(self.batch.all());
         all
@@ -951,6 +1022,13 @@ impl Ornith {
         }
     }
 
+    /// A tensor of weights given to an order at `place` and the place after it (its bytes, and the same as
+    /// 32-bit numbers), from where the tensor begins in its buffer.
+    pub(crate) fn at(enc: &ComputeCommandEncoderRef, w: &Wt, place: u64) {
+        enc.set_buffer(place, Some(&w.buf), w.off);
+        enc.set_buffer(place + 1, Some(&w.buf), w.off);
+    }
+
     fn set(&self, enc: &ComputeCommandEncoderRef, kernel: &str, p: &R, bufs: &[(u64, &Buffer)]) {
         enc.set_compute_pipeline_state(&self.k[kernel]);
         enc.set_bytes(0, std::mem::size_of::<R>() as u64, p as *const R as *const _);
@@ -968,6 +1046,7 @@ impl Ornith {
     fn mv(&self, enc: &ComputeCommandEncoderRef, b: &R, w: &Wt, x: (&Buffer, usize), out: &Buffer, ooff: usize, flags: u32, rps: u64) {
         let p = R { ty: w.ty, rows: w.rows as u32, nsb: (w.cols / 256) as u32, flags, ooff: ooff as u32, rps: rps as u32, ..*b };
         self.set(enc, "mv", &p, &[(1, &w.buf), (2, &w.buf), (3, x.0), (4, out), (5, &self.hist), (6, &self.f)]);
+        Self::at(enc, w, 1);
         enc.set_buffer(3, Some(x.0), (x.1 * 4) as u64);
         self.rows(enc, w.rows, rps);
     }
@@ -987,8 +1066,8 @@ impl Ornith {
                 (p.rows[i], p.ty[i], p.ooff[i]) = (w.rows as u32, w.ty, off as u32);
                 rows += w.rows;
             }
-            enc.set_buffer(1 + 2 * i as u64, Some(&w.buf), 0);
-            enc.set_buffer(2 + 2 * i as u64, Some(&w.buf), 0);
+            enc.set_buffer(1 + 2 * i as u64, Some(&w.buf), w.off);
+            enc.set_buffer(2 + 2 * i as u64, Some(&w.buf), w.off);
             enc.set_buffer(10 + i as u64, Some(out), 0);
         }
         enc.set_bytes(0, std::mem::size_of::<M4>() as u64, &p as *const M4 as *const _);
@@ -1086,11 +1165,16 @@ impl Ornith {
         let p = R { nsb: (c.d / 256) as u32, rps: self.rps[1] as u32, ..b };
         if on(11) {
             self.set(enc, "gateup", &p, &[(1, &l.ge.buf), (2, &l.ge.buf), (3, &l.ue.buf), (4, &l.ue.buf), (5, &l.gs.buf), (6, &l.gs.buf), (7, &l.us.buf), (8, &l.us.buf), (9, &self.h), (10, &self.sel), (11, &self.act)]);
+            for (i, w) in [&l.ge, &l.ue, &l.gs, &l.us].into_iter().enumerate() {
+                Self::at(enc, w, 1 + 2 * i as u64);
+            }
             self.rows(enc, (c.n_used + 1) * c.ff_exp, self.rps[1]);
         }
         let p = R { ty: l.de.ty, ty2: l.ds.ty, rows: c.d as u32, nsb: (c.ff_exp / 256) as u32, rps: self.rps[2] as u32, ..b };
         if on(12) {
             self.set(enc, "down", &p, &[(1, &l.de.buf), (2, &l.de.buf), (3, &l.ds.buf), (4, &l.ds.buf), (5, &self.act), (6, &self.sel), (7, &self.sw), (8, &self.rt), (9, &self.x)]);
+            Self::at(enc, &l.de, 1);
+            Self::at(enc, &l.ds, 3);
             self.rows(enc, c.d, self.rps[2]);
         }
     }
@@ -1098,6 +1182,7 @@ impl Ornith {
     pub fn embed(&self, enc: &ComputeCommandEncoderRef, slot: usize, pos: usize, tok: usize) {
         let p = R { tok: (slot * self.n_ctx + tok) as u32, nsb: (self.c.d / 256) as u32, ..self.base(pos) };
         self.set(enc, "embed", &p, &[(1, &self.embd.buf), (2, &self.tok), (3, &self.x), (4, &self.pics[slot])]);
+        enc.set_buffer(1, Some(&self.embd.buf), self.embd.off);
         enc.dispatch_threads(size(self.c.d as u64), size(64));
     }
 
@@ -1148,7 +1233,7 @@ impl Ornith {
             // and a product over a quarter of the rows costs a quarter. KGPU_HEAD_ROWS=0: all of them.
             // (`wide`: all of them, for a conversation whose words lie further on: Chinese)
             let short = if pick && !wide { self.head_rows.min(self.c.n_vocab) } else { self.c.n_vocab };
-            let out = Wt { buf: self.output.buf.clone(), ty: self.output.ty, rows: short, cols: self.output.cols };
+            let out = Wt { buf: self.output.buf.clone(), off: self.output.off, ty: self.output.ty, rows: short, cols: self.output.cols };
             self.mv(enc, &b, &out, (&self.h, 0), &self.logits, 0, 0, self.out_rps);
             if pick {
                 self.set(enc, "pick", &R { n: short as u32, tok: (slot * self.n_ctx + pos + 1) as u32, ..b }, &[(1, &self.logits), (2, &self.tok)]);
@@ -1293,6 +1378,22 @@ impl Ornith {
             cb.wait_until_completed();
             assert!(cb.status() == MTLCommandBufferStatus::Completed, "the graphics processor did not finish its orders");
         });
+    }
+
+    /// The same room shared out anew: `slots` conversations of `n_ctx` tokens each, no more positions in all
+    /// than at first (four of 16,384, or two of 32,768, or one of 65,536). What every conversation had kept is
+    /// void after it: the caller begins them all again.
+    pub fn relay(&mut self, slots: usize, n_ctx: usize) {
+        assert!(slots >= 1 && slots <= self.pics.len() && n_ctx % 64 == 0 && slots * n_ctx <= self.total);
+        self.ks = self.ks / self.n_ctx * n_ctx;
+        (self.slots, self.n_ctx) = (slots, n_ctx);
+        let nr = self.c.n_rot;
+        // SAFETY: the buffer has a row for every position there is room for, and the graphics processor is not at work
+        let rows = unsafe { std::slice::from_raw_parts_mut(self.batch.turn.contents() as *mut f32, self.total * nr) };
+        for s in 0..slots {
+            rows[s * n_ctx * nr..(s + 1) * n_ctx * nr].copy_from_slice(&self.batch.plain[..n_ctx * nr]);
+        }
+        self.laid.iter_mut().for_each(|l| *l = false);
     }
 
     /// The conversation's pictures: their cells' vectors, one after another (`d` floats a cell).

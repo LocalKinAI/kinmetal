@@ -1456,9 +1456,12 @@ impl Bufs {
         let shared = MTLResourceOptions::StorageModeShared;
         let room = |per: usize| dev.new_buffer((BATCH * per * 4) as u64 + 64, shared);
         // the turning of each pair of numbers by the position, as llama.cpp builds it
-        let mut turn = vec![0.0f32; n_ctx * o.n_rot];
+        // (for every position there is room for in all: the conversations' room can be shared out anew, fewer
+        // and longer: `Ornith::relay`)
+        let total = n_ctx * slots;
+        let mut turn = vec![0.0f32; total * o.n_rot];
         let theta_scale = o.rope_base.powf(-2.0 / o.n_rot as f32);
-        for pos in 0..n_ctx {
+        for pos in 0..total {
             let mut theta = pos as f32;
             for i in 0..o.n_rot / 2 {
                 turn[pos * o.n_rot + 2 * i] = theta.cos();
@@ -1469,7 +1472,7 @@ impl Bufs {
         // every conversation begins with the table of positions; where one has pictures its rows are laid
         // out again from these (`Ornith::lay`)
         let plain = turn;
-        let turn: Vec<f32> = (0..slots).flat_map(|_| plain.iter().copied()).collect();
+        let turn: Vec<f32> = (0..slots).flat_map(|_| plain[..n_ctx * o.n_rot].iter().copied()).collect();
         Bufs {
             x: room(o.d),
             h: room(o.d),
@@ -1486,8 +1489,8 @@ impl Bufs {
             mixed: room(o.n_head * o.hd),
             // (a head's scores for a batch: a stretch of the conversation's length a token, for as many tokens
             // as `batch_most` lets a batch have)
-            sc: room(n_ctx.min(SCORES) * o.n_head),
-            ap: dev.new_buffer((n_ctx.div_ceil(256) * 64 * o.n_head * o.hd * 4) as u64 + 64, shared),
+            sc: room(total.min(SCORES) * o.n_head),
+            ap: dev.new_buffer((total.div_ceil(256) * 64 * o.n_head * o.hd * 4) as u64 + 64, shared),
             ainv: dev.new_buffer((64 * o.n_head * 4) as u64 + 64, shared),
             rt: room(RT),
             sel: room(16),
@@ -1625,9 +1628,9 @@ impl Ornith {
     /// y[token][yoff + row] (+)= w . x[token], for every token of the batch: `w` a tensor of weights with its
     /// kind, rows and row length, or (kind 2) a matrix among the floats. x and y: (buffer, floats a token).
     fn gemm(&self, enc: &ComputeCommandEncoderRef, b: &Bp, w: Option<&crate::ornith_gpu::Wt>, floats: (u32, usize, usize), x: (&Buffer, usize), y: (&Buffer, usize, usize), add: bool) {
-        let (ty, rows, cols, wbase, buf) = match w {
-            Some(w) => (w.ty, w.rows, w.cols, 0, &w.buf),
-            None => (2, floats.1, floats.2, floats.0, &self.f),
+        let (ty, rows, cols, wbase, buf, wo) = match w {
+            Some(w) => (w.ty, w.rows, w.cols, 0, &w.buf, w.off),
+            None => (2, floats.1, floats.2, floats.0, &self.f, 0),
         };
         let p = Bp { ty, rows: rows as u32, cols: cols as u32, wbase, xs: x.1 as u32, ys: y.1 as u32, yoff: y.2 as u32, flags: if add { 2 } else { 0 }, ..*b };
         if b.flags & (8 | 32) != 0 {
@@ -1638,10 +1641,12 @@ impl Ornith {
             let p = Bp { pady: rps as u32, sgs: 2, ..p };
             let kernel = ["mvr1", "mvr2", "mvr3", "mvr4", "mvr6", "mvr6", "mvr8", "mvr8"][p.nt as usize - 1];
             self.bset(enc, kernel, &p, &[(1, buf), (2, buf), (3, &self.f), (4, x.0), (5, y.0)]);
+            enc.set_buffer(1, Some(buf), wo);
+            enc.set_buffer(2, Some(buf), wo);
             enc.dispatch_thread_groups(size((rows as u64).div_ceil(2 * rps), 1), size(64, 1));
             return;
         }
-        self.gemm_go(enc, &p, buf, &self.f, x.0, y.0, 1);
+        self.gemm_go(enc, &p, (buf, wo), &self.f, x.0, y.0, 1);
     }
 
     /// The same for the experts: `listed`, each expert's matrix (rows `rows` each) times the vectors of the
@@ -1649,7 +1654,7 @@ impl Ornith {
     /// that expert's place in a token's stretch. x and y: (buffer, floats a token, floats one of its experts).
     fn gemm_x(&self, enc: &ComputeCommandEncoderRef, b: &Bp, w: &crate::ornith_gpu::Wt, rows: usize, listed: bool, x: (&Buffer, usize, usize), y: (&Buffer, usize, usize)) {
         let p = Bp { ty: w.ty, rows: rows as u32, cols: w.cols as u32, xs: x.1 as u32, xss: x.2 as u32, ys: y.1 as u32, yss: y.2 as u32, slot: self.c.n_used as u32, flags: if listed { 4 } else { 0 }, ..*b };
-        self.gemm_go(enc, &p, &w.buf, &self.f, x.0, y.0, if listed { self.c.n_exp } else { 1 });
+        self.gemm_go(enc, &p, (&w.buf, w.off), &self.f, x.0, y.0, if listed { self.c.n_exp } else { 1 });
     }
 
     /// Vectors to a square of the batch product: 32, or 64 (KGPU_WIDE=1, with Metal 4's products only).
@@ -1773,13 +1778,16 @@ impl Ornith {
             };
             let xb = if self.half { self.twin(x.0).expect("a buffer with a 16-bit copy") } else { x.0 };
             self.bset(enc, kernel, &p, &[(1, &w.buf), (2, &w.buf), (3, &self.f), (4, xb), (5, y.0), (6, &bt.cnt), (7, &bt.runs), (8, &bt.base)]);
+            crate::ornith_gpu::Ornith::at(enc, w, 1);
             // along the vectors: no more groups than this batch can have runs of this width
             let across = (*most).min(if k == 0 { (b.nt as u64 * self.c.n_used as u64) / wide + self.c.n_exp as u64 } else { *most });
             enc.dispatch_thread_groups(MTLSize { width: across, height: (rows as u64).div_ceil(64), depth: 1 }, size(128, 1));
         }
     }
 
-    fn gemm_go(&self, enc: &ComputeCommandEncoderRef, p: &Bp, w: &Buffer, wf: &Buffer, x: &Buffer, y: &Buffer, experts: usize) {
+    fn gemm_go(&self, enc: &ComputeCommandEncoderRef, p: &Bp, w: (&Buffer, u64), wf: &Buffer, x: &Buffer, y: &Buffer, experts: usize) {
+        // (the matrix: its buffer, and where it begins there)
+        let (w, wo) = w;
         // rows to a group of threads: 64 with Metal 4's products (a last group may have fewer), else 32
         let tall = if self.tensor { 64 } else { 32 };
         assert!((self.tensor || p.rows % 32 == 0) && p.cols % 32 == 0, "a matrix the batch product cannot cut into its squares");
@@ -1799,12 +1807,16 @@ impl Ornith {
                 (false, 128) => "gemm_d32_128", (false, 64) => "gemm_d32_64", _ => "gemm_d32_32",
             };
             self.bset(enc, kernel, p, &[(1, w), (2, w), (3, wf), (4, x), (5, y)]);
+            enc.set_buffer(1, Some(w), wo);
+            enc.set_buffer(2, Some(w), wo);
             enc.dispatch_thread_groups(MTLSize { width: (p.nt as u64).div_ceil(nrb), height: tall, depth: 1 }, size(128, 1));
             return;
         }
         let wide = self.across() == 64;
         let kernel = match (wide, self.tensor && self.half) { (true, true) => "gemmw_h", (true, false) => "gemmw", (false, true) => "gemm_h", _ => "gemm" };
         self.bset(enc, kernel, p, &[(1, w), (2, w), (3, wf), (4, x), (5, y), (6, &self.batch.cnt), (7, &self.batch.list), (8, &self.batch.table)]);
+        enc.set_buffer(1, Some(w), wo);
+        enc.set_buffer(2, Some(w), wo);
         // along the vectors: the batch's tokens in 32s, or (with lists) as many squares as the table can hold
         let v = self.across();
         let across = if experts > 1 { (p.nt as u64 * self.c.n_used as u64) / v + experts as u64 } else { (p.nt as u64).div_ceil(v) };
@@ -1862,6 +1874,13 @@ impl Ornith {
     /// and `logits_of(1)`, what the last layer left at each in `hidden_at`; and the second can be taken back
     /// (`undo_last`), which is what a guessed token needs when the guess was wrong. The arithmetic is the
     /// one-token path's, number for number.
+    /// A few tokens of one conversation (eight at most) read as `pair` reads its two: a row of a matrix to 32
+    /// threads, its weights read once for all of them. For a short stretch this is half the time of `batch`,
+    /// whose orders are laid out for hundreds of tokens.
+    pub fn few(&self, slot: usize, pos0: usize, nt: usize) {
+        objc::rc::autoreleasepool(|| self.batch_in(slot, pos0, pos0, nt, false, None, true, false, None));
+    }
+
     pub fn pair(&self, slot: usize, pos0: usize) {
         objc::rc::autoreleasepool(|| self.batch_in(slot, pos0, pos0, 2, false, None, true, false, None));
     }
@@ -1908,6 +1927,7 @@ impl Ornith {
         let grouped = !own && std::env::var("KGPU_GROUPED").ok().and_then(|v| v.parse::<usize>().ok()).map_or(nt >= 64, |v| nt >= v);
         let ntu = nt as u64;
         self.bset(enc, "embed_b", &Bp { tok0: (slot * self.n_ctx + tok0) as u32, xs: d as u32, ..b }, &[(1, &self.embd.buf), (2, &self.tok), (3, &w.x), (4, &w.ri), (5, &self.pics[if own { 0 } else { slot }])]);
+        enc.set_buffer(1, Some(&self.embd.buf), self.embd.off);
         enc.dispatch_threads(size(d as u64, ntu), size(64, 1));
         enc = seg.mark("embed_b");
         if head {
@@ -2014,7 +2034,7 @@ impl Ornith {
                     let kv = |h: usize| at.lbase + ((h / (c.n_head / c.n_kv)) * self.n_ctx * c.hd) as u32;
                     for h in 0..c.n_head {
                         let p = Bp { ty: 2, rows: seen as u32, cols: c.hd as u32, wbase: kv(h), xs: hs as u32, xoff: (h * c.hd) as u32, ys: stride as u32, yoff: (h * per) as u32, ..b };
-                        self.gemm_go(enc, &p, &self.keys, &self.keys, &w.qr, &w.sc, 1);
+                        self.gemm_go(enc, &p, (&self.keys, 0), &self.keys, &w.qr, &w.sc, 1);
                         enc = if h + 1 < c.n_head { seg.join("attention's products") } else { seg.mark("attention's products") };
                     }
                     self.bset(enc, "attsm_b", &Bp { xs: stride as u32, ys: per as u32, cols: seen as u32, ..b }, &[(1, &w.sc)]);
@@ -2022,7 +2042,7 @@ impl Ornith {
                     enc = seg.mark("attsm_b");
                     for h in 0..c.n_head {
                         let p = Bp { ty: 3, rows: c.hd as u32, cols: seen as u32, wbase: kv(h), padz: c.hd as u32, xs: stride as u32, xoff: (h * per) as u32, ys: hs as u32, yoff: (h * c.hd) as u32, ..b };
-                        self.gemm_go(enc, &p, &self.vals, &self.vals, &w.sc, &w.mixed, 1);
+                        self.gemm_go(enc, &p, (&self.vals, 0), &self.vals, &w.sc, &w.mixed, 1);
                         enc = if h + 1 < c.n_head { seg.join("attention's products") } else { seg.mark("attention's products") };
                     }
                     self.bset(enc, "attgate_b", &b, &[(1, &w.mixed), (2, &w.qg)]);
@@ -2148,10 +2168,15 @@ impl Ornith {
             } else {
                 // each token's experts by themselves, a row to 32 threads
                 self.bset(enc, "gateup_b", &b, &[(1, &l.ge.buf), (2, &l.ge.buf), (3, &l.ue.buf), (4, &l.ue.buf), (5, &l.gs.buf), (6, &l.gs.buf), (7, &l.us.buf), (8, &l.us.buf), (9, &w.h), (10, &w.sel), (11, &w.act)]);
+                for (i, t) in [&l.ge, &l.ue, &l.gs, &l.us].into_iter().enumerate() {
+                    crate::ornith_gpu::Ornith::at(enc, t, 1 + 2 * i as u64);
+                }
                 self.brows(enc, nt * (c.n_used + 1) * c.ff_exp);
                 enc = seg.mark("gateup_b");
                 let p = Bp { ty: l.de.ty, ty2: l.ds.ty, xs: d as u32, ys: RT as u32, ..b };
                 self.bset(enc, "down_b", &p, &[(1, &l.de.buf), (2, &l.de.buf), (3, &l.ds.buf), (4, &l.ds.buf), (5, &w.act), (6, &w.sel), (7, &w.sw), (8, &w.rt), (9, &w.x)]);
+                crate::ornith_gpu::Ornith::at(enc, &l.de, 1);
+                crate::ornith_gpu::Ornith::at(enc, &l.ds, 3);
                 self.brows(enc, nt * d);
                 enc = seg.mark("down_b");
             }
@@ -2288,7 +2313,7 @@ impl Ornith {
         // row read by every 32 tokens)
         for (ex, nt) in [(8usize, 1024usize), (8, 1602), (8, 474), (8, 200), (1, 1602), (1, 474), (1, 200), (1, 100)] {
             let p = Bp { ty: l.ge.ty, rows: (ex * ff) as u32, cols: d as u32, xs: d as u32, ys: per as u32, ..self.bp(0, nt) };
-            time(&format!("plain, {ex} experts' rows as one matrix, {nt} tokens"), nt as f64 * ex as f64 * per_pick, &|enc| self.gemm_go(enc, &p, &l.ge.buf, &self.f, &w.h, &w.g, 1));
+            time(&format!("plain, {ex} experts' rows as one matrix, {nt} tokens"), nt as f64 * ex as f64 * per_pick, &|enc| self.gemm_go(enc, &p, (&l.ge.buf, l.ge.off), &self.f, &w.h, &w.g, 1));
         }
         if std::env::var("KGPU_PLAIN").is_ok() {
             return;

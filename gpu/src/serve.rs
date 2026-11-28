@@ -28,10 +28,6 @@ fn context() -> usize {
     *C.get_or_init(|| std::env::var("KGPU_CTX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(CONTEXT).clamp(2048, 131072).next_multiple_of(64))
 }
 
-/// (a few places short of it: the graphics processor may write a few tokens on before the processor looks)
-fn room() -> usize {
-    context() - 12
-}
 /// tokens of a question read between two steps of the conversations being written
 const CHUNK: usize = 256;
 const NAME: &str = "ornith-1.5:35b";
@@ -48,6 +44,22 @@ struct Job {
     out: Sender<Event>,
     /// set by the connection's thread when its client has gone
     gone: Arc<AtomicBool>,
+    /// the client chooses every token of the reply itself (kinfer, with its own sampler and grammar): it is
+    /// sent what may follow, and says what does (`Asked::Next`)
+    choose: bool,
+    /// and of what may follow it is sent the likeliest `top` tokens (0: all of the vocabulary)
+    top: usize,
+}
+
+/// What a connection asks of the engine's thread.
+enum Asked {
+    Job(Job),
+    /// the token a client that chooses has chosen to follow the last, for the conversation on `seat`
+    Next { seat: usize, token: u32, out: Sender<Event> },
+    /// all of what may follow, for a client that was sent the likeliest and found none of them would do
+    Row { seat: usize, out: Sender<Event> },
+    /// such a conversation is over
+    Close { seat: usize },
 }
 
 /// A part of a conversation that has pictures.
@@ -65,6 +77,10 @@ const PICTURE: u32 = 0x8000_0000;
 enum Event {
     /// whole characters of the reply, as they are written
     Piece(Vec<u8>),
+    /// to a client that chooses: what may follow (a number for every token of the vocabulary, or with `ids`
+    /// for the likeliest tokens only, likeliest first), on which seat, and how many tokens the request was and
+    /// how many of them the seat had in mind
+    Row { seat: usize, ids: Vec<u32>, logits: Vec<f32>, asked: usize, same: usize },
     Done(Cost),
     Failed(String),
 }
@@ -81,6 +97,8 @@ struct Run {
     feed: usize,
     /// where the system's turn ends among the tokens, if the seat has no copy of that place yet
     told: Option<usize>,
+    /// where the model's turn begins at the request's end (see `Seat::marks`), for the seat's second copy
+    turn: usize,
     /// the request's last token has been taken in: what follows is the reply
     begun: bool,
     written: usize,
@@ -89,6 +107,11 @@ struct Run {
     t0: Instant,
     read_s: f64,
     t1: Instant,
+    /// (a client that chooses) the token at `feed` has not been taken in yet; and when it last said anything
+    pending: bool,
+    last: Instant,
+    /// all of what may follow the token last taken in (kept while the client was sent the likeliest only)
+    row: Vec<f32>,
 }
 
 /// A conversation's seat on the graphics processor.
@@ -108,6 +131,8 @@ struct Seat {
     guessing: Guessing,
     /// the conversation's words lie beyond the rows the head looks through for a guess (Chinese): it looks through all
     wide: bool,
+    /// when it last began a request
+    when: Option<Instant>,
     /// the first cell of the conversation's first picture: from there on its cells' places are not their count
     /// (`Ornith::lay`), and the head for guessing ahead, which reads tokens, is not asked
     pictured: Option<usize>,
@@ -160,6 +185,12 @@ struct Engine<'a> {
     seed: u64,
     /// replies are written with the head's guesses where they pay (the file has the head; KGPU_GUESS=0: never)
     guess: bool,
+    /// how the room was shared out at first (conversations, tokens each); whether it may be shared out anew
+    /// for a conversation too long for a seat (KGPU_FLEX=1); and the sharing out that waits for the seats to
+    /// be free
+    base: (usize, usize),
+    flex: bool,
+    wants: Option<(usize, usize)>,
 }
 
 fn now() -> String {
@@ -198,6 +229,14 @@ impl Engine<'_> {
     /// A request given a free seat: the one that has its beginning in mind, or the one longest unused. The
     /// request is handed back if every seat is taken.
     fn seat(&mut self, job: Job) -> Option<Job> {
+        if let Some((slots, n_ctx)) = self.wants {
+            // the room is to be shared out anew, once nothing is being answered
+            if self.seats.iter().any(|s| s.run.is_some()) {
+                return Some(job);
+            }
+            self.relay(slots, n_ctx);
+            self.wants = None;
+        }
         if self.seats.iter().all(|s| s.run.is_some()) {
             return Some(job);
         }
@@ -251,9 +290,32 @@ impl Engine<'_> {
             let _ = job.out.send(Event::Failed("nothing to continue".into()));
             return None;
         }
-        if ids.len() + 16 > context() {
-            let _ = job.out.send(Event::Failed(format!("the conversation is {} tokens: this engine keeps {} at most", ids.len(), context())));
-            return None;
+        let need = ids.len() + 16;
+        if need > self.gpu.n_ctx {
+            // Too long for a seat as the room is shared out now: fewer, longer seats hold it, if the engine may
+            // share its room out anew (KGPU_FLEX=1) and it fits in all of it. That waits until nothing is
+            // being answered; what the seats had in mind is lost.
+            let total = self.base.0 * self.base.1;
+            let mut slots = self.seats.len();
+            let mut fit = None;
+            while self.flex && fit.is_none() && slots > 1 {
+                slots /= 2;
+                let n = total / slots / 64 * 64;
+                if need <= n {
+                    fit = Some((slots, n));
+                }
+            }
+            match fit {
+                Some(layout) => {
+                    self.wants = Some(layout);
+                    return Some(job);
+                }
+                None => {
+                    let most = if self.flex { total } else { self.gpu.n_ctx };
+                    let _ = job.out.send(Event::Failed(format!("the conversation is {} tokens: this engine keeps {} at most", ids.len(), most)));
+                    return None;
+                }
+            }
         }
         // what a state layer has kept cannot be taken back: a seat serves only a request that goes on from
         // everything the seat has taken in
@@ -268,6 +330,21 @@ impl Engine<'_> {
                 if keep > 0 && keep <= same && whole && keep < ids.len() && best.map_or(true, |(_, b, _)| keep > b) {
                     best = Some((i, keep, mark));
                 }
+            }
+        }
+        // Fewer, longer seats than at first, and this request neither goes on from what a seat has in mind nor
+        // needs their length: the room goes back to how it was shared out at first, unless that would lose a
+        // long conversation used in the last two minutes while another seat is there for this request. (With
+        // one seat the long conversation would be lost to this request anyway: back at once, and requests
+        // are answered side by side again.)
+        let rest = std::env::var("KGPU_FLEX_REST").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(120);
+        if best.is_none() && self.seats.len() < self.base.0 && need <= self.base.1 && self.seats.iter().all(|s| s.run.is_none()) {
+            let long = |s: &Seat| s.seen.len() + 16 > self.base.1;
+            let kept = self.seats.iter().any(|s| long(s) && s.when.map_or(false, |w| w.elapsed().as_secs() < rest));
+            let spare = self.seats.iter().any(|s| !long(s));
+            if !(kept && spare) {
+                self.wants = Some(self.base);
+                return Some(job);
             }
         }
         let (i, same) = match best {
@@ -331,8 +408,32 @@ impl Engine<'_> {
         let rng = job.seed.map_or(self.seed, |s| s.wrapping_mul(0x9E37_79B9_7F4A_7C15)) | 1;
         let t = Instant::now();
         self.seats[i].used = self.count;
-        self.seats[i].run = Some(Run { job, same, at: same, feed: ids.len() - 1, told, ids, begun: false, written: 0, bytes: Vec::new(), rng, t0: t, read_s: 0.0, t1: t });
+        self.seats[i].when = Some(t);
+        // The seat's other place to go back to: where the model's turn begins at the request's end, before
+        // whatever opens its thinking. The next request of the conversation gives this turn back as the
+        // client keeps it (its thinking left out, or an empty one), so it is the same only as far as there:
+        // a place at the request's very end would not serve it, and the conversation since the system's turn
+        // would be read again with every turn. Without such a turn at the end: the end, but for its last token.
+        let last = ids.len() - 1;
+        let begins = self.tk.encode("<|im_start|>assistant\n");
+        let turn = (last.saturating_sub(8)..=last.saturating_sub(begins.len().max(1)))
+            .rev()
+            .find(|j| !begins.is_empty() && ids[*j..].starts_with(&begins))
+            .map(|j| j + begins.len())
+            .filter(|p| *p > same && *p <= last)
+            .unwrap_or(last);
+        self.seats[i].run = Some(Run { job, same, at: same, feed: ids.len() - 1, told, turn, ids, begun: false, written: 0, bytes: Vec::new(), rng, t0: t, read_s: 0.0, t1: t, pending: true, last: t, row: Vec::new() });
         None
+    }
+
+    /// The room shared out anew (see `Ornith::relay`): every seat begins again.
+    fn relay(&mut self, slots: usize, n_ctx: usize) {
+        self.gpu.relay(slots, n_ctx);
+        self.seats = (0..slots).map(|_| Seat::default()).collect();
+        for i in 0..slots {
+            self.gpu.reset(i);
+        }
+        eprintln!("kinmetal: {slots} conversations of {n_ctx} tokens each from now on");
     }
 
     /// One round: the request that has waited longest to be read has a stretch of it read; then every
@@ -356,7 +457,17 @@ impl Engine<'_> {
             if let Some(told) = run.told.filter(|t| *t > run.at) {
                 n = n.min(told - run.at);
             }
-            self.gpu.batch(i, run.at, run.at, n, false);
+            // and where the model's turn begins, for the other copy
+            if run.turn > run.at {
+                n = n.min(run.turn - run.at);
+            }
+            if n <= crate::ornith_batch::TOGETHER {
+                // a few tokens (the request's end after the place kept for the next turn, a short turn):
+                // read as the reply's own tokens are, in a third of the time `batch` takes for so few
+                self.gpu.few(i, run.at, n);
+            } else {
+                self.gpu.batch(i, run.at, run.at, n, false);
+            }
             if self.guess && s.head_at == run.at && s.pictured.is_none() {
                 // the head for guessing ahead reads the stretch too (a fortieth of the reading), so that the
                 // reply does not wait for it after its first word
@@ -370,18 +481,24 @@ impl Engine<'_> {
                 s.marks[0] = Some(run.at);
                 run.told = None;
             }
-            if run.at == last {
+            if run.at == run.turn {
                 self.gpu.keep(i, 1);
                 s.marks[1] = Some(run.at);
             }
         }
-        let rows: Vec<(usize, usize)> = self.seats.iter().enumerate().filter_map(|(i, s)| s.run.as_ref().filter(|r| !reading(r)).map(|r| (i, r.feed))).collect();
+        let rows: Vec<(usize, usize)> = self.seats.iter().enumerate().filter_map(|(i, s)| s.run.as_ref().filter(|r| !reading(r) && (!r.job.choose || r.pending)).map(|r| (i, r.feed))).collect();
         match rows.len() {
             0 => {}
             1 => {
                 let (i, p) = rows[0];
                 let run = self.seats[i].run.as_ref().unwrap();
-                let k = 8.min(run.job.most - run.written.min(run.job.most)).min(room().saturating_sub(p + 1));
+                let k = 8.min(run.job.most - run.written.min(run.job.most)).min((self.gpu.n_ctx - 12).saturating_sub(p + 1));
+                if run.job.choose {
+                    self.gpu.run(|enc| self.gpu.token(enc, i, p, p, true, false));
+                    let row = self.gpu.logits().to_vec();
+                    self.chosen(i, row);
+                    return;
+                }
                 let alone = busy == 1 && !waiting && run.begun && k >= 2;
                 // KGPU_TOP: a reply's first token is taken by the plain path, and what was likeliest there is said
                 let top = !run.begun && std::env::var("KGPU_TOP").is_ok();
@@ -415,10 +532,106 @@ impl Engine<'_> {
             _ => {
                 self.gpu.step(&rows);
                 for (row, (i, _)) in rows.iter().enumerate() {
+                    if self.seats[*i].run.as_ref().unwrap().job.choose {
+                        let logits = self.gpu.logits_of(row).to_vec();
+                        self.chosen(*i, logits);
+                        continue;
+                    }
                     let run = self.seats[*i].run.as_mut().unwrap();
                     let nx = model::sample(self.gpu.logits_of(row), run.job.temperature, run.job.top_p, &mut run.rng);
                     self.took(*i, nx);
                 }
+            }
+        }
+    }
+
+    /// Seat `i`'s token at `feed` has been taken in, and its client chooses what follows: it is sent what may.
+    fn chosen(&mut self, i: usize, logits: Vec<f32>) {
+        let s = &mut self.seats[i];
+        let run = s.run.as_mut().unwrap();
+        s.seen.push(self.gpu.toks(i)[run.feed]);
+        if !run.begun {
+            run.begun = true;
+            run.read_s = run.t0.elapsed().as_secs_f64();
+            run.t1 = Instant::now();
+        }
+        (run.pending, run.last) = (false, Instant::now());
+        let (ids, sent) = match run.job.top {
+            0 => (Vec::new(), logits),
+            n => {
+                // the likeliest n, likeliest first: a pass over the vocabulary that keeps the n best seen
+                // (a float's bits put in the order of the floats, so that a heap can keep them)
+                let key = |v: f32| -> u32 {
+                    let b = v.to_bits();
+                    if b >> 31 == 0 { b | 0x8000_0000 } else { !b }
+                };
+                let n = n.min(logits.len());
+                let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(u32, u32)>> = logits[..n].iter().enumerate().map(|(i, v)| std::cmp::Reverse((key(*v), i as u32))).collect();
+                let mut least = heap.peek().unwrap().0.0;
+                for (i, v) in logits.iter().enumerate().skip(n) {
+                    let k = key(*v);
+                    if k > least {
+                        heap.pop();
+                        heap.push(std::cmp::Reverse((k, i as u32)));
+                        least = heap.peek().unwrap().0.0;
+                    }
+                }
+                let mut best: Vec<(u32, u32)> = heap.into_iter().map(|e| e.0).collect();
+                best.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)));
+                let (ids, vals): (Vec<u32>, Vec<f32>) = best.iter().map(|(_, i)| (*i, logits[*i as usize])).unzip();
+                run.row = logits;
+                (ids, vals)
+            }
+        };
+        if run.job.out.send(Event::Row { seat: i, ids, logits: sent, asked: run.ids.len(), same: run.same }).is_err() {
+            finish(s, false);
+        }
+    }
+
+    /// All of what may follow, for the client of the conversation on `seat`.
+    fn whole(&mut self, seat: usize, out: Sender<Event>) {
+        match self.seats.get(seat).and_then(|s| s.run.as_ref()).filter(|r| r.job.choose && !r.pending && !r.row.is_empty()) {
+            Some(r) => {
+                let _ = out.send(Event::Row { seat, ids: Vec::new(), logits: r.row.clone(), asked: r.ids.len(), same: r.same });
+            }
+            None => {
+                let _ = out.send(Event::Failed("no conversation waits for a token on that seat".into()));
+            }
+        }
+    }
+
+    /// The client of the conversation on `seat` has chosen `token` to follow.
+    fn next(&mut self, seat: usize, token: u32, out: Sender<Event>) {
+        let waits = self.seats.get(seat).and_then(|s| s.run.as_ref()).map_or(false, |r| r.job.choose && !r.pending && r.at + 1 >= r.ids.len());
+        if !waits {
+            let _ = out.send(Event::Failed("no conversation waits for a token on that seat".into()));
+            return;
+        }
+        let feed = self.seats[seat].run.as_ref().unwrap().feed;
+        if feed + 2 >= self.gpu.n_ctx - 12 || token as usize >= self.gpu.c.n_vocab {
+            let _ = out.send(Event::Failed(format!("the conversation is {} tokens: this engine keeps {} at most", feed + 2, self.gpu.n_ctx)));
+            finish(&mut self.seats[seat], false);
+            return;
+        }
+        let run = self.seats[seat].run.as_mut().unwrap();
+        self.gpu.toks(seat)[run.feed + 1] = token;
+        run.feed += 1;
+        run.written += 1;
+        run.job.out = out;
+        (run.pending, run.last) = (true, Instant::now());
+    }
+
+    /// Whether any conversation has something for the graphics processor to do (one whose client chooses and
+    /// has not said what follows has not).
+    fn busy(&self) -> bool {
+        self.seats.iter().any(|s| s.run.as_ref().map_or(false, |r| !r.job.choose || r.pending || r.at + 1 < r.ids.len()))
+    }
+
+    /// Conversations whose clients choose and have said nothing for a minute are over: the client has gone.
+    fn forget(&mut self) {
+        for s in &mut self.seats {
+            if s.run.as_ref().map_or(false, |r| r.job.choose && !r.pending && r.last.elapsed().as_secs() >= 60) {
+                finish(s, false);
             }
         }
     }
@@ -440,7 +653,7 @@ impl Engine<'_> {
             return finish(s, false);
         }
         let on = say(run, &self.tk, nx);
-        if !on || run.written >= run.job.most || run.feed + 1 >= room() {
+        if !on || run.written >= run.job.most || run.feed + 1 >= self.gpu.n_ctx - 12 {
             return finish(s, false);
         }
         self.gpu.toks(i)[run.feed + 1] = nx;
@@ -514,7 +727,7 @@ impl Engine<'_> {
             }
         }
         run.feed = p + k;
-        if !on || run.written >= run.job.most || run.feed + 1 >= room() {
+        if !on || run.written >= run.job.most || run.feed + 1 >= self.gpu.n_ctx - 12 {
             finish(s, false);
         }
     }
@@ -566,8 +779,56 @@ fn request(s: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
     Some((method, path, got[end + 4..end + 4 + length].to_vec()))
 }
 
+/// A request's "parts": the conversation as tokens and pictures, in order. A picture comes as the file its
+/// reader's vectors were written to (32-bit floats, a cell after another, row after row), how many cells it
+/// has across, and a number that tells it from other pictures.
+fn parts_of(asked: &kinfer_core::json::Value) -> Result<Vec<Part>, String> {
+    let mut parts = Vec::new();
+    for part in asked.get("parts").and_then(|p| p.arr()).unwrap_or(&[]) {
+        if let Some(ids) = part.get("ids").and_then(|i| i.arr()) {
+            parts.push(Part::Tokens(ids.iter().filter_map(|n| n.num()).map(|n| n as u32).collect()));
+        } else if let Some(pic) = part.get("picture") {
+            let num = |k: &str| pic.get(k).and_then(|n| n.num()).unwrap_or(0.0);
+            let bytes = match pic.get("file").and_then(|f| f.str()).map(std::fs::read) {
+                Some(Ok(b)) if !b.is_empty() && b.len() % 4 == 0 => b,
+                _ => return Err("a picture's vectors could not be read".into()),
+            };
+            let vectors = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            parts.push(Part::Picture { vectors, across: (num("across") as usize).max(1), key: num("key") as u32 });
+        }
+    }
+    Ok(parts)
+}
+
+/// To a client that chooses: what may follow, as the vocabulary's numbers one after another (32-bit floats),
+/// with the seat and the request's counts in the answer's head.
+fn row(s: &mut TcpStream, back: Result<Event, mpsc::RecvError>) {
+    match back {
+        Ok(Event::Row { seat, ids, logits, asked, same }) => {
+            // (X-Top: how many of the likeliest tokens follow, their numbers first and then what each may; 0: all)
+            let mut sent = format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nX-Seat: {seat}\r\nX-Asked: {asked}\r\nX-Cached: {same}\r\nX-Top: {}\r\nConnection: close\r\n\r\n", (ids.len() + logits.len()) * 4, ids.len()).into_bytes();
+            sent.reserve((ids.len() + logits.len()) * 4);
+            for id in &ids {
+                sent.extend_from_slice(&id.to_le_bytes());
+            }
+            for v in &logits {
+                sent.extend_from_slice(&v.to_le_bytes());
+            }
+            let _ = s.write_all(&sent);
+        }
+        Ok(Event::Failed(err)) => {
+            let body = format!("{{\"error\":{}}}\n", quoted(&err));
+            let _ = s.write_all(format!("{}{}", head("400 Bad Request", "application/json", Some(body.len())), body).as_bytes());
+        }
+        _ => {
+            let body = "{\"error\":\"the conversation is over\"}\n";
+            let _ = s.write_all(format!("{}{}", head("410 Gone", "application/json", Some(body.len())), body).as_bytes());
+        }
+    }
+}
+
 /// A connection: its request read, handed to the engine's thread, and the reply written as it comes back.
-fn answer(jobs: Sender<Job>, bytes: u64, s: &mut TcpStream) {
+fn answer(jobs: Sender<Asked>, bytes: u64, s: &mut TcpStream) {
     let Some((method, path, body)) = request(s) else { return };
     let json = "application/json";
     let plain = |s: &mut TcpStream, status: &str, kind: &str, body: String| {
@@ -593,23 +854,10 @@ fn answer(jobs: Sender<Job>, bytes: u64, s: &mut TcpStream) {
             if raw {
                 ask.prompt = asked.get("prompt").and_then(|p| p.str()).unwrap_or("").to_string();
             }
-            // "parts" (with "raw"): the conversation as tokens and pictures, in order. A picture comes as the
-            // file its reader's vectors were written to (32-bit floats, a cell after another, row after row),
-            // how many cells it has across, and a number that tells it from other pictures.
-            let mut parts = Vec::new();
-            for part in asked.get("parts").and_then(|p| p.arr()).filter(|_| raw).unwrap_or(&[]) {
-                if let Some(ids) = part.get("ids").and_then(|i| i.arr()) {
-                    parts.push(Part::Tokens(ids.iter().filter_map(|n| n.num()).map(|n| n as u32).collect()));
-                } else if let Some(pic) = part.get("picture") {
-                    let num = |k: &str| pic.get(k).and_then(|n| n.num()).unwrap_or(0.0);
-                    let bytes = match pic.get("file").and_then(|f| f.str()).map(std::fs::read) {
-                        Some(Ok(b)) if !b.is_empty() && b.len() % 4 == 0 => b,
-                        _ => return plain(s, "400 Bad Request", json, "{\"error\":\"a picture's vectors could not be read\"}\n".to_string()),
-                    };
-                    let vectors = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-                    parts.push(Part::Picture { vectors, across: (num("across") as usize).max(1), key: num("key") as u32 });
-                }
-            }
+            let parts = match if raw { parts_of(&asked) } else { Ok(Vec::new()) } {
+                Ok(p) => p,
+                Err(err) => return plain(s, "400 Bad Request", json, format!("{{\"error\":{}}}\n", quoted(&err))),
+            };
             match asked.get("messages").and_then(|m| m.arr()) {
                 // a conversation: the family's turns, with the functions the request declares (crate::tools)
                 Some(messages) => match crate::tools::prompt(messages, &tools) {
@@ -626,8 +874,8 @@ fn answer(jobs: Sender<Job>, bytes: u64, s: &mut TcpStream) {
             let (mut begun, mut said) = (false, Vec::new());
             let (out, back) = mpsc::channel();
             let gone = Arc::new(AtomicBool::new(false));
-            let job = Job { prompt: std::mem::take(&mut ask.prompt), parts, most: ask.most, temperature: ask.temperature, top_p: ask.top_p, seed: ask.seed, out, gone: gone.clone() };
-            if jobs.send(job).is_err() {
+            let job = Job { prompt: std::mem::take(&mut ask.prompt), parts, most: ask.most, temperature: ask.temperature, top_p: ask.top_p, seed: ask.seed, out, gone: gone.clone(), choose: false, top: 0 };
+            if jobs.send(Asked::Job(job)).is_err() {
                 return plain(s, "503 Service Unavailable", json, "{\"error\":\"the engine has stopped\"}\n".to_string());
             }
             let r = loop {
@@ -650,6 +898,7 @@ fn answer(jobs: Sender<Job>, bytes: u64, s: &mut TcpStream) {
                         }
                     }
                     Ok(Event::Done(cost)) => break Ok(cost),
+                    Ok(Event::Row { .. }) => continue,
                     Ok(Event::Failed(err)) => break Err(err),
                     Err(_) => break Err("the engine has stopped".to_string()),
                 }
@@ -703,6 +952,44 @@ fn answer(jobs: Sender<Job>, bytes: u64, s: &mut TcpStream) {
                 Ok(cost) => plain(s, "200 OK", json, ask.whole(NAME, &when, &content, &cost)),
             }
         }
+        // A client that chooses every token itself (kinfer, with its own sampler and grammar): "open" reads the
+        // conversation and answers what may follow it; "next" takes the token chosen and answers what may
+        // follow that; "close" ends it. A conversation left alone for a minute is over.
+        ("POST", "/hold/open") => {
+            let asked = kinfer_core::json::parse(&body).unwrap_or(kinfer_core::json::Value::Null);
+            let parts = match parts_of(&asked) {
+                Ok(p) => p,
+                Err(err) => return plain(s, "400 Bad Request", json, format!("{{\"error\":{}}}\n", quoted(&err))),
+            };
+            let (out, back) = mpsc::channel();
+            let job = Job { prompt: asked.get("prompt").and_then(|p| p.str()).unwrap_or("").to_string(), parts, most: usize::MAX, temperature: 0.0, top_p: 1.0, seed: None, out, gone: Arc::new(AtomicBool::new(false)), choose: true, top: asked.get("top").and_then(|n| n.num()).map_or(0, |n| n as usize).min(4096) };
+            if jobs.send(Asked::Job(job)).is_err() {
+                return plain(s, "503 Service Unavailable", json, "{\"error\":\"the engine has stopped\"}\n".to_string());
+            }
+            row(s, back.recv());
+        }
+        ("POST", "/hold/next") | ("POST", "/hold/close") | ("POST", "/hold/row") => {
+            let asked = kinfer_core::json::parse(&body).unwrap_or(kinfer_core::json::Value::Null);
+            let num = |k: &str| asked.get(k).and_then(|n| n.num()).map(|n| n as usize);
+            let Some(seat) = num("seat") else { return plain(s, "400 Bad Request", json, "{\"error\":\"no seat\"}\n".to_string()) };
+            if path == "/hold/close" {
+                let _ = jobs.send(Asked::Close { seat });
+                return plain(s, "200 OK", json, "{}\n".to_string());
+            }
+            if path == "/hold/row" {
+                let (out, back) = mpsc::channel();
+                if jobs.send(Asked::Row { seat, out }).is_err() {
+                    return plain(s, "503 Service Unavailable", json, "{\"error\":\"the engine has stopped\"}\n".to_string());
+                }
+                return row(s, back.recv());
+            }
+            let Some(token) = num("token") else { return plain(s, "400 Bad Request", json, "{\"error\":\"no token\"}\n".to_string()) };
+            let (out, back) = mpsc::channel();
+            if jobs.send(Asked::Next { seat, token: token as u32, out }).is_err() {
+                return plain(s, "503 Service Unavailable", json, "{\"error\":\"the engine has stopped\"}\n".to_string());
+            }
+            row(s, back.recv());
+        }
         _ => plain(s, "404 Not Found", json, format!("{{\"error\":{}}}\n", quoted(&format!("no such place: {} {}", method, path)))),
     }
 }
@@ -715,16 +1002,28 @@ pub fn serve(path: &str, port: u16) {
     let seats = std::env::var("KGPU_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4).clamp(1, TOGETHER);
     let gpu = Ornith::load(&g, context(), seats);
     let bytes = gpu.bytes as u64;
+    let why = std::env::var("KGPU_WHY").is_ok();
     // once through each way of working, so that the first request does not pay for what is made at first use
+    // (a batch of 64 tokens is enough for that: a long first question is read as fast after it as after one
+    // of 2,032, and the engine is ready 0.7 s sooner; KGPU_WARM=tokens)
     for i in 0..seats {
         gpu.toks(i)[0] = tk.id("<|im_start|>").unwrap_or(0);
         gpu.toks(i)[1] = gpu.toks(i)[0];
     }
     let first = gpu.toks(0)[0];
-    let warm = 2032.min(gpu.batch_most(0));
+    let warm = std::env::var("KGPU_WARM").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64).clamp(1, 2032).min(gpu.batch_most(0));
     gpu.toks(0)[..warm + 1].fill(first);
+    if why {
+        eprintln!("kinmetal: {:6.2} s  loaded; once through each way of working", t.elapsed().as_secs_f64());
+    }
     gpu.batch(0, 0, 0, warm, false);
+    if why {
+        eprintln!("kinmetal: {:6.2} s  a batch read", t.elapsed().as_secs_f64());
+    }
     gpu.run(|enc| gpu.token(enc, 0, 1, 1, true, true));
+    if why {
+        eprintln!("kinmetal: {:6.2} s  a token written", t.elapsed().as_secs_f64());
+    }
     if seats > 1 {
         gpu.step(&(0..seats).map(|i| (i, 0)).collect::<Vec<_>>());
     }
@@ -745,7 +1044,9 @@ pub fn serve(path: &str, port: u16) {
         });
     }
     let guess = gpu.guesses() && std::env::var("KGPU_GUESS").map_or(true, |v| v != "0");
-    let mut e = Engine { gpu, tk, seats: (0..seats).map(|_| Seat::default()).collect(), count: 0, seed, guess };
+    let flex = std::env::var("KGPU_FLEX").map_or(false, |v| v == "1");
+    let base = (seats, gpu.n_ctx);
+    let mut e = Engine { gpu, tk, seats: (0..seats).map(|_| Seat::default()).collect(), count: 0, seed, guess, base, flex, wants: None };
     let listener = TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|err| panic!("port {port}: {err}"));
     let reads = match (e.gpu.tensor, e.gpu.half) {
         (true, true) => "questions read with 16-bit matrix products",
@@ -753,7 +1054,7 @@ pub fn serve(path: &str, port: u16) {
         _ => "questions read the older way",
     };
     eprintln!("kinmetal: {} ready after {:.1} s, {:.1} GiB of weights on the graphics processor, {} conversations at once, {}; listening on 127.0.0.1:{}", NAME, t.elapsed().as_secs_f64(), bytes as f64 / 1073741824.0, seats, reads, port);
-    let (jobs, asked) = mpsc::channel::<Job>();
+    let (jobs, asked) = mpsc::channel::<Asked>();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             if let Ok(mut s) = stream {
@@ -768,14 +1069,30 @@ pub fn serve(path: &str, port: u16) {
     // this thread holds the engine: requests come to it, and it shares the graphics processor out among them
     let mut waiting: VecDeque<Job> = VecDeque::new();
     loop {
-        if waiting.is_empty() && e.seats.iter().all(|s| s.run.is_none()) {
-            match asked.recv() {
-                Ok(job) => waiting.push_back(job),
-                Err(_) => return,
+        let mut said = Vec::new();
+        if waiting.is_empty() && !e.busy() {
+            // nothing to work on: wait for a connection to ask (looking now and then for clients that choose
+            // and have gone)
+            match asked.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(a) => said.push(a),
+                Err(mpsc::RecvTimeoutError::Timeout) => e.forget(),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
         }
-        while let Ok(job) = asked.try_recv() {
-            waiting.push_back(job);
+        while let Ok(a) = asked.try_recv() {
+            said.push(a);
+        }
+        for a in said {
+            match a {
+                Asked::Job(job) => waiting.push_back(job),
+                Asked::Next { seat, token, out } => e.next(seat, token, out),
+                Asked::Row { seat, out } => e.whole(seat, out),
+                Asked::Close { seat } => {
+                    if let Some(s) = e.seats.get_mut(seat).filter(|s| s.run.as_ref().map_or(false, |r| r.job.choose)) {
+                        finish(s, true);
+                    }
+                }
+            }
         }
         while let Some(job) = waiting.pop_front() {
             if let Some(back) = e.seat(job) {
