@@ -759,6 +759,26 @@ pub fn wall(enc: &ComputeCommandEncoderRef) {
 
 impl Ornith {
     /// `slots`: how many conversations it can keep at once (each has its own state, keys and values, and tokens).
+    /// Whether this build can run the file: a file of the family with weights of another kind (Ornith-397B at
+    /// 5 bits), or one the machine's memory would not hold (every weight is kept resident), is refused before
+    /// anything of it is loaded or read ahead. kinfer then reads the file with llama.cpp, as it would have.
+    pub fn fits(g: &Gguf) -> Result<(), String> {
+        if g.str("general.architecture") != Some("qwen35moe") {
+            return Err(format!("this build runs the qwen35moe family: the file is {}", g.str("general.architecture").unwrap_or("of no family it names")));
+        }
+        if let Some(t) = g.tensors.iter().find(|t| t.dims.len() >= 2 && !matches!(t.ty, gguf::Q4_K | gguf::Q6_K | gguf::F32 | gguf::F16)) {
+            return Err(format!("this build reads weights of 4 and 6 bits: {} is of another kind ({})", t.name, t.ty));
+        }
+        if !g.tensor("token_embd.weight").map_or(false, |t| t.ty == gguf::Q4_K) {
+            return Err("the token matrix is not 4 bits".into());
+        }
+        let have = memory();
+        if have > 0 && (g.len as u64) >= have / 10 * 7 {
+            return Err(format!("the file is {} GB and the machine has {} GB of memory: it would not fit", g.len >> 30, have >> 30));
+        }
+        Ok(())
+    }
+
     pub fn load(g: &Gguf, n_ctx: usize, slots: usize) -> Ornith {
         // Reading in batches goes over the tokens kept 32 and 64 at a time (attention's scores, the squares of a
         // product): a conversation's room is a whole number of those, or the last ones would be written past it.
@@ -772,6 +792,9 @@ impl Ornith {
             }
         };
         assert!(c.k_dim == 128 && c.v_dim % 32 == 0 && c.v_dim <= 1024 && c.hd % 32 == 0 && 1024 % c.hd == 0 && c.n_exp == 256 && c.n_used <= 16 && c.d % 256 == 0 && c.ff_exp % 256 == 0 && c.d_conv == 4 && n_ctx <= 131072, "sizes this build cannot run");
+        if let Err(why) = Self::fits(g) {
+            panic!("{why}");
+        }
         let dev = Device::system_default().expect("no graphics processor");
         let src = format!("#include <metal_simdgroup_matrix>\n{}\n{}", SRC, crate::ornith_batch::SRC);
         // With Metal 4's matrix products where the machine can build them (KGPU_TENSOR=0: without).

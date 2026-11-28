@@ -609,6 +609,15 @@ impl Gpu {
 
 /// A file's bytes without reading them in: the system brings a part in when it is looked at (a large model
 /// is then not held twice while its weights are put on the graphics processor).
+/// The whole of a mapped file will be needed: the system may read ahead.
+pub(crate) fn needed(file: &'static [u8]) {
+    extern "C" {
+        fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
+    }
+    // SAFETY: advice (3: will be needed) about a view that `map` made and that is never unmapped
+    unsafe { madvise(file.as_ptr() as *mut _, file.len(), 3) };
+}
+
 pub(crate) fn map(path: &str) -> &'static [u8] {
     use std::os::fd::AsRawFd;
     extern "C" {
@@ -619,11 +628,6 @@ pub(crate) fn map(path: &str) -> &'static [u8] {
     // SAFETY: a private, read-only view of a file that is open; it is never unmapped (the program ends first)
     let p = unsafe { mmap(std::ptr::null_mut(), len, 1, 2, f.as_raw_fd(), 0) };
     assert!(p as isize != -1, "the model could not be mapped");
-    extern "C" {
-        fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
-    }
-    // SAFETY: advice about the view just made (3: it will all be needed, so the system may read ahead)
-    unsafe { madvise(p, len, 3) };
     // SAFETY: the view is `len` bytes and lasts as long as the program
     unsafe { std::slice::from_raw_parts(p as *const u8, len) }
 }

@@ -997,7 +997,20 @@ fn answer(jobs: Sender<Asked>, bytes: u64, s: &mut TcpStream) {
 pub fn serve(path: &str, port: u16) {
     let t = Instant::now();
     let file = crate::map(path);
-    let g = Gguf::parse(file).expect("gguf");
+    let g = match Gguf::parse(file) {
+        Ok(g) => g,
+        Err(why) => {
+            eprintln!("kinmetal: this file is not run: not a GGUF file this build reads ({why})");
+            std::process::exit(3);
+        }
+    };
+    if let Err(why) = Ornith::fits(&g) {
+        // (said and left in the ordinary way: an abort would have the system write a report about a process
+        // that has hundreds of gigabytes mapped, which takes it a long while)
+        eprintln!("kinmetal: this file is not run: {why}");
+        std::process::exit(3);
+    }
+    crate::needed(file);
     let tk = tok::Tokenizer::load(&g).expect("tokenizer");
     let seats = std::env::var("KGPU_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4).clamp(1, TOGETHER);
     let gpu = Ornith::load(&g, context(), seats);
