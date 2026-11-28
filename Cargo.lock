@@ -162,6 +162,7 @@ dependencies = [
 name = "kinfer-gpu"
 version = "0.0.1"
 dependencies = [
+ "foreign-types",
  "kinfer-core",
  "metal",
  "objc",

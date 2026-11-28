@@ -968,6 +968,14 @@ fn main() {
     if a.len() >= 3 && a[2] == "serve" {
         return serve::serve(&a[1], a.get(3).and_then(|v| v.parse().ok()).unwrap_or(11598));
     }
+    if a.len() >= 3 && a[2] == "xbench" {
+        // the experts' product by itself, several shapes of lists (timing only)
+        let g = Gguf::parse(map(&a[1])).expect("gguf");
+        let gpu = ornith_gpu::Ornith::load(&g, 2048, 1);
+        eprintln!("[{} matrix products]", match (gpu.tensor, gpu.half) { (true, true) => "16-bit", (true, false) => "32-bit", _ => "the older" });
+        gpu.bench_experts();
+        return;
+    }
     if a.len() >= 4 && a[2] == "oprofb" {
         // a question read in batches, every order sent by itself and timed
         let g = Gguf::parse(map(&a[1])).expect("gguf");

@@ -630,7 +630,7 @@ impl Ornith {
         let src = format!("#include <metal_simdgroup_matrix>\n{}\n{}", SRC, crate::ornith_batch::SRC);
         // With Metal 4's matrix products where the machine can build them (KGPU_TENSOR=0: without).
         let four = std::env::var("KGPU_TENSOR").map_or(true, |v| v != "0")
-            .then(|| dev.new_library_with_source(&format!("#define KGPU_TENSOR 1\n{src}"), &crate::bench::metal4()).ok())
+            .then(|| dev.new_library_with_source(&format!("#define KGPU_TENSOR 1\n{src}"), &crate::bench::metal4()).map_err(|e| if std::env::var("KGPU_WHY").is_ok() { eprintln!("{e}") }).ok())
             .flatten();
         let tensor = four.is_some();
         // The batch product as 16-bit numbers where the chip has units made for them: Apple's M5 and A19 on, known
@@ -642,7 +642,9 @@ impl Ornith {
         let lib = four.unwrap_or_else(|| dev.new_library_with_source(&src, &CompileOptions::new()).expect("the graphics processor's program"));
         let mut k = HashMap::new();
         if tensor {
-            k.insert("gemm_h", dev.new_compute_pipeline_state_with_function(&lib.get_function("gemm_h", None).unwrap()).unwrap());
+            for name in ["gemm_h", "gemmw", "gemmw_h", "gemm_d32_32", "gemm_d32_64", "gemm_d32_128", "gemm_d16_32", "gemm_d16_64", "gemm_d16_128", "gemm_l32_8", "gemm_l32_16", "gemm_l32_32", "gemm_l32_64", "gemm_l32_128", "gemm_l16_8", "gemm_l16_16", "gemm_l16_32", "gemm_l16_64", "gemm_l16_128"] {
+                k.insert(name, dev.new_compute_pipeline_state_with_function(&lib.get_function(name, None).unwrap()).unwrap());
+            }
         }
         for name in ["embed", "norm", "mv", "mvn", "delta", "normgate", "aprep", "attend", "route1", "route2", "gateup", "down", "pick"] {
             k.insert(name, dev.new_compute_pipeline_state_with_function(&lib.get_function(name, None).unwrap()).unwrap());

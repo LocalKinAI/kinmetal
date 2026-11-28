@@ -175,6 +175,267 @@ kernel void gemm_h(constant Bp &p [[buffer(0)]], const device uchar *W [[buffer(
     threadgroup float sc[2048];
     gemm_t<half>(p, W, W4, WF, x, y, cnt, list, table, tg, t, sa, sb, sc);
 }
+
+// The same with 64 of the vectors to a group of 128 threads: the weights are made numbers once for twice as many
+// vectors (making them is more than half of a square's work), and an expert picked by 33 to 64 tokens is read
+// once, not twice. Four products of 64 x 16 a step; the results leave through `sc` 32 vectors at a time.
+template <typename T>
+static inline void gemm_w(constant Bp &p, const device uchar *W, const device uint *W4, const device float *WF,
+                          const device float4 *x, device float *y, const device uint *cnt, const device uint *list,
+                          const device uint *table, uint3 tg, ushort t,
+                          threadgroup T *sa, threadgroup T *sb, threadgroup float *sc) {
+    constexpr int NR0 = 64, NR1H = 16, NK = 32, NV = 64;
+    bool listed = (p.flags & 4) != 0;
+    if (listed && tg.x >= cnt[256]) return;
+    uint e = listed ? table[tg.x] / 64 : 0;
+    uint col0 = (listed ? table[tg.x] % 64 : tg.x) * NV, row0 = tg.y * NR0;
+    uint ncols = listed ? cnt[e] : p.nt;
+    if (col0 >= ncols) return;
+    uint rmine = t / 2, rpart = (t % 2) * 16;   // this thread's row of the 64, and its 16 of the 32 weights
+    uint vmine = t / 2, vpart = (t % 2) * 16;   // its vector of the 64, and its 16 of the 32 numbers
+    bool rlive = row0 + rmine < p.rows, vlive = col0 + vmine < ncols;
+    uint ent = !vlive ? 0 : listed ? list[e * p.cap + col0 + vmine] : (col0 + vmine) * 16 + p.slot;
+    uint xv = ((ent / 16) * p.xs + (ent % 16) * p.xss + p.xoff) / 4;
+    uint row = e * p.rows + row0 + rmine;
+    uint blocks = min((ncols - col0 + 15) / 16, 4u);   // sixteens of vectors with any in them
+
+    auto tA = tensor<threadgroup T, dextents<int32_t, 2>, tensor_inline>(sa, dextents<int32_t, 2>(NK, NR0));
+    auto tB0 = tensor<threadgroup T, dextents<int32_t, 2>, tensor_inline>(sb, dextents<int32_t, 2>(NK, NR1H));
+    auto tB1 = tensor<threadgroup T, dextents<int32_t, 2>, tensor_inline>(sb + NR1H * NK, dextents<int32_t, 2>(NK, NR1H));
+    auto tB2 = tensor<threadgroup T, dextents<int32_t, 2>, tensor_inline>(sb + 2 * NR1H * NK, dextents<int32_t, 2>(NK, NR1H));
+    auto tB3 = tensor<threadgroup T, dextents<int32_t, 2>, tensor_inline>(sb + 3 * NR1H * NK, dextents<int32_t, 2>(NK, NR1H));
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(NR1H, NR0, NK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<4>> mm;
+    auto cT0 = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tB0), float>();
+    auto cT1 = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tB1), float>();
+    auto cT2 = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tB2), float>();
+    auto cT3 = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tB3), float>();
+
+    for (uint k0 = 0; k0 < p.cols; k0 += NK) {
+        float4 w0 = float4(0.0f), w1 = w0, w2 = w0, w3 = w0;
+        if (rlive) {
+            weights8(p.ty, W, W4, WF, p.wbase, row, p.cols, k0 + rpart, p.padz, w0, w1);
+            weights8(p.ty, W, W4, WF, p.wbase, row, p.cols, k0 + rpart + 8, p.padz, w2, w3);
+        }
+        float4 b0 = float4(0.0f), b1 = b0, b2 = b0, b3 = b0;
+        if (vlive) {
+            uint at = xv + (k0 + vpart) / 4;
+            b0 = x[at]; b1 = x[at + 1]; b2 = x[at + 2]; b3 = x[at + 3];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup T *a = sa + rmine * NK + rpart;
+        a[0] = T(w0.x); a[1] = T(w0.y); a[2] = T(w0.z); a[3] = T(w0.w);
+        a[4] = T(w1.x); a[5] = T(w1.y); a[6] = T(w1.z); a[7] = T(w1.w);
+        a[8] = T(w2.x); a[9] = T(w2.y); a[10] = T(w2.z); a[11] = T(w2.w);
+        a[12] = T(w3.x); a[13] = T(w3.y); a[14] = T(w3.z); a[15] = T(w3.w);
+        threadgroup T *b = sb + vmine * NK + vpart;
+        b[0] = T(b0.x); b[1] = T(b0.y); b[2] = T(b0.z); b[3] = T(b0.w);
+        b[4] = T(b1.x); b[5] = T(b1.y); b[6] = T(b1.z); b[7] = T(b1.w);
+        b[8] = T(b2.x); b[9] = T(b2.y); b[10] = T(b2.z); b[11] = T(b2.w);
+        b[12] = T(b3.x); b[13] = T(b3.y); b[14] = T(b3.z); b[15] = T(b3.w);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto sA = tA.slice(0, 0);
+        auto sB0 = tB0.slice(0, 0);
+        mm.run(sB0, sA, cT0);
+        if (blocks > 1) {
+            auto sB1 = tB1.slice(0, 0);
+            mm.run(sB1, sA, cT1);
+        }
+        if (blocks > 2) {
+            auto sB2 = tB2.slice(0, 0);
+            mm.run(sB2, sA, cT2);
+        }
+        if (blocks > 3) {
+            auto sB3 = tB3.slice(0, 0);
+            mm.run(sB3, sA, cT3);
+        }
+    }
+    auto tC0 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc, dextents<int32_t, 2>(NR0, NR1H));
+    auto tC1 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc + NR1H * NR0, dextents<int32_t, 2>(NR0, NR1H));
+    // the first 32 vectors' results, then the other 32's: the thread's row for 16 of them each time
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    cT0.store(tC0);
+    if (blocks > 1) cT1.store(tC1);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (rlive) {
+        for (uint i = 0; i < 16; i++) {
+            uint col = col0 + rpart + i;
+            if (col < ncols) {
+                uint en = listed ? list[e * p.cap + col] : col * 16 + p.slot;
+                uint o = (en / 16) * p.ys + (en % 16) * p.yss + p.yoff + row0 + rmine;
+                float v = sc[(rpart + i) * NR0 + rmine];
+                if (p.flags & 2) v += y[o];
+                y[o] = v;
+            }
+        }
+    }
+    if (blocks > 2) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        cT2.store(tC0);
+        if (blocks > 3) cT3.store(tC1);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (rlive) {
+            for (uint i = 0; i < 16; i++) {
+                uint col = col0 + 32 + rpart + i;
+                if (col < ncols) {
+                    uint en = listed ? list[e * p.cap + col] : col * 16 + p.slot;
+                    uint o = (en / 16) * p.ys + (en % 16) * p.yss + p.yoff + row0 + rmine;
+                    float v = sc[(rpart + i) * NR0 + rmine];
+                    if (p.flags & 2) v += y[o];
+                    y[o] = v;
+                }
+            }
+        }
+    }
+}
+
+kernel void gemmw(constant Bp &p [[buffer(0)]], const device uchar *W [[buffer(1)]], const device uint *W4 [[buffer(2)]],
+                  const device float *WF [[buffer(3)]], const device float4 *x [[buffer(4)]], device float *y [[buffer(5)]],
+                  const device uint *cnt [[buffer(6)]], const device uint *list [[buffer(7)]], const device uint *table [[buffer(8)]],
+                  uint3 tg [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]]) {
+    threadgroup float sa[2048];
+    threadgroup float sb[2048];
+    threadgroup float sc[2048];
+    gemm_w<float>(p, W, W4, WF, x, y, cnt, list, table, tg, t, sa, sb, sc);
+}
+
+kernel void gemmw_h(constant Bp &p [[buffer(0)]], const device uchar *W [[buffer(1)]], const device uint *W4 [[buffer(2)]],
+                    const device float *WF [[buffer(3)]], const device float4 *x [[buffer(4)]], device float *y [[buffer(5)]],
+                    const device uint *cnt [[buffer(6)]], const device uint *list [[buffer(7)]], const device uint *table [[buffer(8)]],
+                    uint3 tg [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]]) {
+    threadgroup half sa[2048];
+    threadgroup half sb[2048];
+    threadgroup float sc[2048];
+    gemm_w<half>(p, W, W4, WF, x, y, cnt, list, table, tg, t, sa, sb, sc);
+}
+
+// A matrix times the batch's tokens when the vectors lie one after another at even steps (every product but the
+// experts' lists), laid out as llama.cpp's own Metal 4 product: a group of 128 threads has 64 rows and 128 of the
+// vectors. Only the weights go through the group's memory (made numbers once for 128 vectors, not for 32); the
+// vectors are read where they lie and the results written where they belong, by the product itself. NRB: the
+// vectors to a group, fewer when the product is small (a few big groups leave the graphics processor idle).
+// T: what the weights are multiplied as; XT: what the vectors are kept as where they lie. An M5's 16-bit units
+// are used only when both are half, so there the vectors have a 16-bit copy (`half_b`). (The product's own
+// "may round as it likes" also brings those units in for 32-bit vectors, as llama.cpp has it; it was 7 times
+// further from the reference: 1.2e-1 of the largest number after 110 tokens against 1.6e-2. Not used.)
+template <typename T, int NRB, typename XT>
+static inline void gemm_d(constant Bp &p, const device uchar *W, const device uint *W4, const device float *WF,
+                          device XT *x, device float *y, uint3 tg, ushort t, threadgroup T *sa) {
+    constexpr int NRA = 64, NK = 32;
+    uint col0 = tg.x * NRB, row0 = tg.y * NRA;
+    if (col0 >= p.nt || row0 >= p.rows) return;
+    uint rmine = t / 2, rpart = (t % 2) * 16;   // this thread's row of the 64, and its 16 of the 32 weights
+    bool rlive = row0 + rmine < p.rows;
+    uint row = row0 + rmine;
+    int tileM = min(NRA, int(p.rows - row0)), tileN = min(NRB, int(p.nt - col0));
+    device XT *xb = x + col0 * p.xs + p.slot * p.xss + p.xoff;
+    auto tA = tensor(sa, dextents<int32_t, 2>(NK, NRA));
+    auto tB0 = tensor(xb, dextents<int32_t, 2>(NK, tileN), array<int, 2>({1, int(p.xs)}));
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(NRB, NRA, NK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<4>> mm;
+    auto cT = mm.template get_destination_cooperative_tensor<decltype(tB0), decltype(tA), float>();
+    for (uint k0 = 0; k0 < p.cols; k0 += NK) {
+        float4 w0 = float4(0.0f), w1 = w0, w2 = w0, w3 = w0;
+        if (rlive) {
+            weights8(p.ty, W, W4, WF, p.wbase, row, p.cols, k0 + rpart, p.padz, w0, w1);
+            weights8(p.ty, W, W4, WF, p.wbase, row, p.cols, k0 + rpart + 8, p.padz, w2, w3);
+        }
+        threadgroup T *a = sa + rmine * NK + rpart;
+        a[0] = T(w0.x); a[1] = T(w0.y); a[2] = T(w0.z); a[3] = T(w0.w);
+        a[4] = T(w1.x); a[5] = T(w1.y); a[6] = T(w1.z); a[7] = T(w1.w);
+        a[8] = T(w2.x); a[9] = T(w2.y); a[10] = T(w2.z); a[11] = T(w2.w);
+        a[12] = T(w3.x); a[13] = T(w3.y); a[14] = T(w3.z); a[15] = T(w3.w);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto tBv = tensor(xb + k0, dextents<int32_t, 2>(NK, tileN), array<int, 2>({1, int(p.xs)}));
+        mm.run(tBv, tA, cT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    device float *yb = y + col0 * p.ys + p.slot * p.yss + p.yoff + row0;
+    auto tD = tensor(yb, dextents<int32_t, 2>(tileM, tileN), array<int, 2>({1, int(p.ys)}));
+    cT.store(tD);
+}
+
+#define GEMM_D(NAME, T, NRB) \
+kernel void NAME(constant Bp &p [[buffer(0)]], const device uchar *W [[buffer(1)]], const device uint *W4 [[buffer(2)]], \
+                 const device float *WF [[buffer(3)]], device T *x [[buffer(4)]], device float *y [[buffer(5)]], \
+                 uint3 tg [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]]) { \
+    threadgroup T sa[2048]; \
+    gemm_d<T, NRB, T>(p, W, W4, WF, x, y, tg, t, sa); \
+}
+GEMM_D(gemm_d32_32, float, 32)
+GEMM_D(gemm_d32_64, float, 64)
+GEMM_D(gemm_d32_128, float, 128)
+GEMM_D(gemm_d16_32, half, 32)
+GEMM_D(gemm_d16_64, half, 64)
+GEMM_D(gemm_d16_128, half, 128)
+
+// The same for the experts: a group's place along the vectors is a place in the table `runs_b` made for runs of
+// this width (which expert, and where among the tokens that picked it the run begins; `pady` says which table). The picks stand in the order of the experts, one
+// expert's after another's (`fill_b`), their vectors gathered in that order (`gather_b`) and their results left
+// in it: so an expert's vectors lie one after another and the product reads and writes them in place.
+template <typename T, int NRB, typename XT>
+static inline void gemm_l(constant Bp &p, const device uchar *W, const device uint *W4, const device float *WF,
+                          device XT *x, device float *y, const device uint *cnt, const device uint *runs,
+                          const device uint *base, uint3 tg, ushort t, threadgroup T *sa) {
+    constexpr int NRA = 64, NK = 32;
+    if (tg.x >= runs[p.pady]) return;
+    uint run = runs[8 + p.pady * 2048 + tg.x];
+    uint e = run / 4096, col0 = run % 4096, row0 = tg.y * NRA;
+    uint ncols = cnt[e];
+    if (col0 >= ncols || row0 >= p.rows) return;
+    uint rmine = t / 2, rpart = (t % 2) * 16;
+    bool rlive = row0 + rmine < p.rows;
+    uint row = e * p.rows + row0 + rmine;
+    int tileM = min(NRA, int(p.rows - row0)), tileN = min(NRB, int(ncols - col0));
+    uint q0 = base[e] + col0;
+    device XT *xb = x + q0 * p.xs;
+    auto tA = tensor(sa, dextents<int32_t, 2>(NK, NRA));
+    auto tB0 = tensor(xb, dextents<int32_t, 2>(NK, tileN), array<int, 2>({1, int(p.xs)}));
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(NRB, NRA, NK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<4>> mm;
+    auto cT = mm.template get_destination_cooperative_tensor<decltype(tB0), decltype(tA), float>();
+    for (uint k0 = 0; k0 < p.cols; k0 += NK) {
+        float4 w0 = float4(0.0f), w1 = w0, w2 = w0, w3 = w0;
+        if (rlive) {
+            weights8(p.ty, W, W4, WF, p.wbase, row, p.cols, k0 + rpart, p.padz, w0, w1);
+            weights8(p.ty, W, W4, WF, p.wbase, row, p.cols, k0 + rpart + 8, p.padz, w2, w3);
+        }
+        threadgroup T *a = sa + rmine * NK + rpart;
+        a[0] = T(w0.x); a[1] = T(w0.y); a[2] = T(w0.z); a[3] = T(w0.w);
+        a[4] = T(w1.x); a[5] = T(w1.y); a[6] = T(w1.z); a[7] = T(w1.w);
+        a[8] = T(w2.x); a[9] = T(w2.y); a[10] = T(w2.z); a[11] = T(w2.w);
+        a[12] = T(w3.x); a[13] = T(w3.y); a[14] = T(w3.z); a[15] = T(w3.w);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto tBv = tensor(xb + k0, dextents<int32_t, 2>(NK, tileN), array<int, 2>({1, int(p.xs)}));
+        mm.run(tBv, tA, cT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    device float *yb = y + q0 * p.ys + row0;
+    auto tD = tensor(yb, dextents<int32_t, 2>(tileM, tileN), array<int, 2>({1, int(p.ys)}));
+    cT.store(tD);
+}
+
+#define GEMM_L(NAME, T, NRB) \
+kernel void NAME(constant Bp &p [[buffer(0)]], const device uchar *W [[buffer(1)]], const device uint *W4 [[buffer(2)]], \
+                 const device float *WF [[buffer(3)]], device T *x [[buffer(4)]], device float *y [[buffer(5)]], \
+                 const device uint *cnt [[buffer(6)]], const device uint *runs [[buffer(7)]], const device uint *base [[buffer(8)]], \
+                 uint3 tg [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]]) { \
+    threadgroup T sa[2048]; \
+    gemm_l<T, NRB, T>(p, W, W4, WF, x, y, cnt, runs, base, tg, t, sa); \
+}
+GEMM_L(gemm_l32_8, float, 8)
+GEMM_L(gemm_l32_16, float, 16)
+GEMM_L(gemm_l32_32, float, 32)
+GEMM_L(gemm_l32_64, float, 64)
+GEMM_L(gemm_l32_128, float, 128)
+GEMM_L(gemm_l16_8, half, 8)
+GEMM_L(gemm_l16_16, half, 16)
+GEMM_L(gemm_l16_32, half, 32)
+GEMM_L(gemm_l16_64, half, 64)
+GEMM_L(gemm_l16_128, half, 128)
 #else
 // A matrix times a batch of vectors. A group of 128 threads has 32 rows and 32 of the vectors. The row is gone
 // along 32 numbers at a time: the threads put their 32 x 32 weights (as floats) and the vectors' 32 x 32 numbers
@@ -362,6 +623,144 @@ MVR(mvr8, 8)
 kernel void nop_b(constant Bp &p [[buffer(0)]], uint i [[thread_position_in_grid]]) {
 }
 
+// x += h, number by number, for the batch's tokens (a layer's way out, when the product could not add it itself)
+kernel void add_b(constant Bp &p [[buffer(0)]], const device float *h [[buffer(1)]], device float *x [[buffer(2)]],
+                  uint i [[thread_position_in_grid]]) {
+    if (i < p.nt * p.d) x[i] += h[i];
+}
+
+// The picks put in the order of the experts, in three orders. `count_b`: how many tokens picked each expert.
+kernel void count_b(constant Bp &p [[buffer(0)]], const device uint *sel [[buffer(1)]], device atomic_uint *cnt [[buffer(2)]],
+                    uint2 g [[thread_position_in_grid]]) {
+    uint s = g.x, t = g.y;
+    if (s >= p.n_used || t >= p.nt) return;
+    atomic_fetch_add_explicit(&cnt[sel[t * 16 + s]], 1, memory_order_relaxed);
+}
+
+// `runs_b`: where each expert's picks begin (one expert's after another's); the counters `fill_b` hands places
+// out with, at nought; and each expert's picks cut into runs for the products. A run costs nearly the same full
+// or not, and less the narrower it is, so there are products of several widths (up to four; `cover` names them
+// at 200.., how many at 210): an expert's picks are runs of the widest while they fill one, and what is left is
+// cut as `cover` says for that many (a count, then which widths, four bits each). Each width has its table of
+// runs (expert * 4096 + where the run begins among the expert's picks), 2048 places from 8 + width * 2048 on,
+// and the first numbers of `runs` say how many each table holds. One group of 256 threads, a thread an expert.
+kernel void runs_b(constant Bp &p [[buffer(0)]], device atomic_uint *cnt [[buffer(1)]], device uint *runs [[buffer(2)]],
+                   device uint *base [[buffer(3)]], device atomic_uint *fill [[buffer(4)]], const device uint *cover [[buffer(5)]],
+                   uint e [[thread_index_in_threadgroup]]) {
+    threadgroup uint n[256];
+    threadgroup uint nk[1024];
+    uint wmax = cover[200];
+    uint mine = atomic_load_explicit(&cnt[e], memory_order_relaxed);
+    uint full = mine / wmax, code = cover[mine % wmax], cn = code & 15;
+    uint my[4] = {full, 0, 0, 0};
+    for (uint i = 0; i < cn; i++) my[(code >> (4 + 4 * i)) & 15] += 1;
+    n[e] = mine;
+    for (uint k = 0; k < 4; k++) nk[e * 4 + k] = my[k];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint b = 0;
+    uint at[4] = {0, 0, 0, 0};
+    for (uint j = 0; j < e; j++) {
+        b += n[j];
+        for (uint k = 0; k < 4; k++) at[k] += nk[j * 4 + k];
+    }
+    base[e] = b;
+    atomic_store_explicit(&fill[e], 0, memory_order_relaxed);
+    uint col = 0;
+    for (uint i = 0; i < full; i++) {
+        runs[8 + at[0]] = e * 4096 + col;
+        at[0] += 1;
+        col += wmax;
+    }
+    for (uint i = 0; i < cn; i++) {
+        uint k = (code >> (4 + 4 * i)) & 15;
+        runs[8 + k * 2048 + at[k]] = e * 4096 + col;
+        at[k] += 1;
+        col += cover[200 + k];
+    }
+    if (e == 255) {
+        base[256] = b + mine;
+        for (uint k = 0; k < 4; k++) runs[k] = at[k];
+    }
+}
+
+// `fill_b`: every pick given its place (the order within an expert is as the threads come: it changes no result,
+// each pick is worked out by itself); `ent` says which pick stands at a place (token * 16 + which of its picks),
+// `pos` at which place a pick stands.
+kernel void fill_b(constant Bp &p [[buffer(0)]], const device uint *sel [[buffer(1)]], device atomic_uint *fill [[buffer(2)]],
+                   const device uint *base [[buffer(3)]], device uint *ent [[buffer(4)]], device uint *pos [[buffer(5)]],
+                   uint2 g [[thread_position_in_grid]]) {
+    uint s = g.x, t = g.y;
+    if (s >= p.n_used || t >= p.nt) return;
+    uint e = sel[t * 16 + s];
+    uint q = base[e] + atomic_fetch_add_explicit(&fill[e], 1, memory_order_relaxed);
+    ent[q] = t * 16 + s;
+    pos[t * 16 + s] = q;
+}
+
+// each pick's token's vector, copied to the pick's place
+kernel void gather_b(constant Bp &p [[buffer(0)]], const device uint *ent [[buffer(1)]], const device float4 *h [[buffer(2)]],
+                     device float4 *hx [[buffer(3)]], uint2 g [[thread_position_in_grid]]) {
+    uint i = g.x, q = g.y, d4 = p.d / 4;
+    if (i >= d4 || q >= p.nt * p.n_used) return;
+    hx[q * d4 + i] = h[(ent[q] / 16) * d4 + i];
+}
+
+// The 16-bit copies of what the products read (where the products are 16-bit). `half_b`: `rows` numbers copied.
+kernel void half_b(constant Bp &p [[buffer(0)]], const device float *x [[buffer(1)]], device half *xh [[buffer(2)]],
+                   uint i [[thread_position_in_grid]]) {
+    if (i < p.rows) xh[i] = half(x[i]);
+}
+
+// `gather_b` for the copies (two 16-bit numbers at a time)
+kernel void gather_h(constant Bp &p [[buffer(0)]], const device uint *ent [[buffer(1)]], const device uint *h [[buffer(2)]],
+                     device uint *hx [[buffer(3)]], uint2 g [[thread_position_in_grid]]) {
+    uint i = g.x, q = g.y, d2 = p.d / 2;
+    if (i >= d2 || q >= p.nt * p.n_used) return;
+    hx[q * d2 + i] = h[(ent[q] / 16) * d2 + i];
+}
+
+// `silu_mul_x` and `silu_mul_s` leaving 16-bit numbers
+kernel void silu_mul_xh(constant Bp &p [[buffer(0)]], const device float *g [[buffer(1)]], const device float *u [[buffer(2)]],
+                        device half *act [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    if (i >= p.nt * p.n_used * p.ff) return;
+    act[i] = half(silu(g[i]) * u[i]);
+}
+
+kernel void silu_mul_sh(constant Bp &p [[buffer(0)]], const device float *g [[buffer(1)]], const device float *u [[buffer(2)]],
+                        device half *act [[buffer(3)]], uint2 gr [[thread_position_in_grid]]) {
+    uint i = gr.x, t = gr.y;
+    if (i >= p.ff || t >= p.nt) return;
+    uint at = t * (p.n_used + 1) * p.ff + p.n_used * p.ff + i;
+    act[at] = half(silu(g[at]) * u[at]);
+}
+
+// silu(gate) * up, number by number: for the picks in their places, and for the expert every token goes through
+kernel void silu_mul_x(constant Bp &p [[buffer(0)]], const device float *g [[buffer(1)]], const device float *u [[buffer(2)]],
+                       device float *act [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    if (i >= p.nt * p.n_used * p.ff) return;
+    act[i] = silu(g[i]) * u[i];
+}
+
+kernel void silu_mul_s(constant Bp &p [[buffer(0)]], const device float *g [[buffer(1)]], const device float *u [[buffer(2)]],
+                       device float *act [[buffer(3)]], uint2 gr [[thread_position_in_grid]]) {
+    uint i = gr.x, t = gr.y;
+    if (i >= p.ff || t >= p.nt) return;
+    uint at = t * (p.n_used + 1) * p.ff + p.n_used * p.ff + i;
+    act[at] = silu(g[at]) * u[at];
+}
+
+// `slotsum_b` when the picks' results stand in their places (`pos`)
+kernel void slotsum_x(constant Bp &p [[buffer(0)]], const device float *dout [[buffer(1)]], const device float *sw [[buffer(2)]],
+                      const device float *rt [[buffer(3)]], device float *x [[buffer(4)]], const device float *doutx [[buffer(5)]],
+                      const device uint *pos [[buffer(6)]], uint2 g [[thread_position_in_grid]]) {
+    uint r = g.x, t = g.y;
+    if (r >= p.d || t >= p.nt) return;
+    uint per = (p.n_used + 1) * p.d;
+    float sum = rt[t * p.ys + p.n_exp] * dout[t * per + p.n_used * p.d + r];
+    for (uint s = 0; s < p.n_used; s++) sum += sw[t * 16 + s] * doutx[pos[t * 16 + s] * p.d + r];
+    x[t * p.d + r] += sum;
+}
+
 // the lists of who picked which expert, emptied
 kernel void clear_b(device atomic_uint *cnt [[buffer(1)]], uint i [[thread_position_in_grid]]) {
     if (i < 256) atomic_store_explicit(&cnt[i], 0, memory_order_relaxed);
@@ -381,9 +780,10 @@ kernel void group_b(constant Bp &p [[buffer(0)]], const device uint *sel [[buffe
 // The table of the experts' squares, after `group_b`: an expert with n tokens on its list has ceil(n / 32) squares
 // of 32 vectors; the table names them one after another (expert * 64 + which square), and the place after the
 // 256 counts holds how many there are. One group of 256 threads, a thread an expert.
-kernel void tiles_b(device atomic_uint *cnt [[buffer(1)]], device uint *table [[buffer(2)]], uint e [[thread_index_in_threadgroup]]) {
+kernel void tiles_b(constant Bp &p [[buffer(0)]], device atomic_uint *cnt [[buffer(1)]], device uint *table [[buffer(2)]], uint e [[thread_index_in_threadgroup]]) {
     threadgroup uint n[256];
-    uint mine = (atomic_load_explicit(&cnt[e], memory_order_relaxed) + 31) / 32;
+    uint wide = p.pady == 64 ? 64 : 32;   // vectors to a square
+    uint mine = (atomic_load_explicit(&cnt[e], memory_order_relaxed) + wide - 1) / wide;
     n[e] = mine;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint base = 0;
@@ -779,7 +1179,7 @@ kernel void down_b(constant Bp &p [[buffer(0)]], const device uchar *DE [[buffer
 }
 "#;
 
-pub const KERNELS: [&str; 29] = ["nop_b", "delta_r", "norm_r", "mvr1", "mvr2", "mvr3", "mvr4", "mvr6", "mvr8", "attsm_b", "attgate_b", "tiles_b", "gemm", "clear_b", "group_b", "silu_mul_b", "slotsum_b", "embed_b", "norm_b", "conv_b", "keep_b", "delta_b", "normgate_b", "aprep_b", "attend_b", "shgate_b", "route2_b", "gateup_b", "down_b"];
+pub const KERNELS: [&str; 41] = ["half_b", "gather_h", "silu_mul_xh", "silu_mul_sh", "count_b", "runs_b", "fill_b", "gather_b", "silu_mul_x", "silu_mul_s", "slotsum_x", "add_b", "nop_b", "delta_r", "norm_r", "mvr1", "mvr2", "mvr3", "mvr4", "mvr6", "mvr8", "attsm_b", "attgate_b", "tiles_b", "gemm", "clear_b", "group_b", "silu_mul_b", "slotsum_b", "embed_b", "norm_b", "conv_b", "keep_b", "delta_b", "normgate_b", "aprep_b", "attend_b", "shgate_b", "route2_b", "gateup_b", "down_b"];
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -859,6 +1259,30 @@ pub struct Bufs {
     list: Buffer,
     /// the experts' squares of 32 vectors, one after another (see `tiles_b`)
     table: Buffer,
+    /// the picks in the order of the experts (see `base_b`, `fill_b`): where an expert's begin, the counters that
+    /// hand places out, which pick stands at a place and at which place a pick stands
+    base: Buffer,
+    fill: Buffer,
+    /// the experts' runs by width (see `runs_b`), and how what is left of an expert's picks is cut into runs
+    runs: Buffer,
+    cover: Buffer,
+    /// the widths, and how many groups of threads each width's product is given along the vectors
+    widths: std::sync::OnceLock<Vec<(u64, u64)>>,
+    ent: Buffer,
+    pos: Buffer,
+    /// in that order: the picks' vectors, their gate and up results, those multiplied, their down results
+    hx: Buffer,
+    gx: Buffer,
+    ux: Buffer,
+    actx: Buffer,
+    doutx: Buffer,
+    /// 16-bit copies of what the products read, each laid out as the buffer it copies (h, y, mixed, act, hx, actx)
+    hh: Buffer,
+    yh: Buffer,
+    mixedh: Buffer,
+    acth: Buffer,
+    hxh: Buffer,
+    actxh: Buffer,
     /// a position's cosines and sines, for every position kept
     turn: Buffer,
     /// when every row is a token of a conversation of its own: each row's conversation and position
@@ -913,6 +1337,24 @@ impl Bufs {
             cnt: dev.new_buffer(257 * 4 + 64, shared),
             list: dev.new_buffer((256 * BATCH * 4) as u64 + 64, shared),
             table: dev.new_buffer(((BATCH * o.n_used / 32 + 256) * 4) as u64 + 64, shared),
+            base: dev.new_buffer(257 * 4 + 64, shared),
+            fill: dev.new_buffer(257 * 4 + 64, shared),
+            runs: dev.new_buffer((8 + 4 * 2048) * 4 + 64, shared),
+            cover: dev.new_buffer(256 * 4, shared),
+            widths: std::sync::OnceLock::new(),
+            ent: room(16),
+            pos: room(16),
+            hx: room(o.n_used * o.d),
+            gx: room(o.n_used * o.ff_exp),
+            ux: room(o.n_used * o.ff_exp),
+            actx: room(o.n_used * o.ff_exp),
+            doutx: room(o.n_used * o.d),
+            hh: dev.new_buffer((BATCH * o.d * 2) as u64 + 64, shared),
+            yh: dev.new_buffer((BATCH * o.d_inner * 2) as u64 + 64, shared),
+            mixedh: dev.new_buffer((BATCH * o.n_head * o.hd * 2) as u64 + 64, shared),
+            acth: dev.new_buffer((BATCH * (o.n_used + 1) * o.ff_exp * 2) as u64 + 64, shared),
+            hxh: dev.new_buffer((BATCH * o.n_used * o.d * 2) as u64 + 64, shared),
+            actxh: dev.new_buffer((BATCH * o.n_used * o.ff_exp * 2) as u64 + 64, shared),
             turn: dev.new_buffer_with_data(turn.as_ptr() as *const _, (turn.len() * 4) as u64, shared),
             ri: dev.new_buffer((BATCH * 2 * 4) as u64 + 64, shared),
             logits: dev.new_buffer((TOGETHER * o.n_vocab * 4) as u64 + 64, shared),
@@ -1000,14 +1442,154 @@ impl Ornith {
         self.gemm_go(enc, &p, &w.buf, &self.f, x.0, y.0, if listed { self.c.n_exp } else { 1 });
     }
 
+    /// Vectors to a square of the batch product: 32, or 64 (KGPU_WIDE=1, with Metal 4's products only).
+    fn across(&self) -> u64 {
+        if self.tensor && std::env::var("KGPU_WIDE").map_or(false, |v| v == "1") { 64 } else { 32 }
+    }
+
+    /// The products whose vectors lie at even steps are made 128 vectors at a time, read and written where
+    /// they lie (KGPU_DIRECT=0: as before; needs Metal 4's products).
+    fn direct(&self) -> bool {
+        self.tensor && std::env::var("KGPU_DIRECT").map_or(true, |v| v != "0")
+    }
+
+    /// The widths of the experts' products read in place, widest first (at most four), and for each how many
+    /// groups of threads its order is given along the vectors. Made once, with the table `runs_b` cuts what is
+    /// left of an expert's picks by: the cheapest runs that cover it, by what a run of each width costs
+    /// (microseconds, measured: nearly the same full or not). KGPU_LWS=64,32 and KGPU_LCOST=8.9,5.3 to try others.
+    fn widths(&self) -> &[(u64, u64)] {
+        self.batch.widths.get_or_init(|| {
+            let list = |name: &str| std::env::var(name).ok().map(|v| v.split(',').filter_map(|x| x.trim().parse::<f64>().ok()).collect::<Vec<f64>>());
+            // (measured, a run of 8 / 16 / 32 / 64 / 128: M3 Ultra, 32-bit 2.8 / 3.6 / 5.2 / 8.8 / 17; M5 Max, 16-bit
+            // 2.3 / 2.4 / 2.6 / 3.4 / 5.4. But every width is an order more, and an order takes a fifth of a
+            // millisecond at the least: more than two widths lost what the better cover won.)
+            let (dw, dc): (&[f64], &[f64]) = if self.half { (&[64.0], &[3.4]) } else { (&[64.0, 32.0], &[8.8, 5.2]) };
+            let w: Vec<u64> = list("KGPU_LWS").unwrap_or(dw.to_vec()).iter().map(|x| *x as u64).collect();
+            let cost = list("KGPU_LCOST").unwrap_or(dc.to_vec());
+            assert!(!w.is_empty() && w.len() <= 4 && cost.len() >= w.len() && w.windows(2).all(|p| p[0] > p[1]) && w.iter().all(|x| [8, 16, 32, 64, 128].contains(x)), "widths: at most four of 128, 64, 32, 16, 8, widest first, and a cost for each");
+            let wmax = w[0] as usize;
+            // best[r]: the cheapest runs covering r picks, as (cost, the widths' numbers)
+            let mut best: Vec<(f64, Vec<usize>)> = vec![(0.0, vec![])];
+            for r in 1..wmax {
+                let mut pick = (f64::MAX, vec![]);
+                for (k, wk) in w.iter().enumerate() {
+                    let left = r.saturating_sub(*wk as usize);
+                    if best[left].1.len() < 4 && cost[k] + best[left].0 < pick.0 {
+                        pick = (cost[k] + best[left].0, [vec![k], best[left].1.clone()].concat());
+                    }
+                }
+                best.push(pick);
+            }
+            // SAFETY: the buffer holds 256 numbers, and the graphics processor is not at work
+            let cover = unsafe { std::slice::from_raw_parts_mut(self.batch.cover.contents() as *mut u32, 256) };
+            let mut most = vec![0u64; w.len()];
+            for (r, (_, ks)) in best.iter().enumerate() {
+                cover[r] = ks.len() as u32 | ks.iter().enumerate().fold(0, |c, (i, k)| c | (*k as u32) << (4 + 4 * i));
+                for k in 0..w.len() {
+                    most[k] = most[k].max(ks.iter().filter(|x| **x == k).count() as u64);
+                }
+            }
+            for (k, wk) in w.iter().enumerate() {
+                cover[200 + k] = *wk as u32;
+            }
+            cover[210] = w.len() as u32;
+            let picks = (BATCH * self.c.n_used) as u64;
+            w.iter().enumerate().map(|(k, wk)| (*wk, (most[k] * 256 + if k == 0 { picks / wk } else { 0 }).min(2048))).collect()
+        })
+    }
+
+    /// The 16-bit copy of a buffer the products read, where they are 16-bit and it has one.
+    fn twin<'a>(&'a self, x: &Buffer) -> Option<&'a Buffer> {
+        let w = &self.batch;
+        let id = |b: &Buffer| foreign_types::ForeignType::as_ptr(b) as usize;
+        [(&w.h, &w.hh), (&w.y, &w.yh), (&w.mixed, &w.mixedh), (&w.act, &w.acth), (&w.hx, &w.hxh), (&w.actx, &w.actxh)].into_iter().find(|(f, _)| id(f) == id(x)).map(|(_, h)| h)
+    }
+
+    /// Where the products are 16-bit: the order that copies `n` numbers of `x` to its 16-bit copy.
+    fn halve(&self, enc: &ComputeCommandEncoderRef, x: &Buffer, n: usize) -> bool {
+        if !(self.half && self.direct()) {
+            return false;
+        }
+        let xh = self.twin(x).expect("a buffer with a 16-bit copy");
+        self.bset(enc, "half_b", &Bp { rows: n as u32, ..Bp::default() }, &[(1, x), (2, xh)]);
+        enc.dispatch_threads(size(n as u64, 1), size(64, 1));
+        true
+    }
+
+    /// The order that copies each pick's token's vector to the pick's place (the 16-bit copies, where the
+    /// products are 16-bit).
+    fn gather(&self, enc: &ComputeCommandEncoderRef, b: &Bp) {
+        let (w, d, picks) = (&self.batch, self.c.d as u64, b.nt as u64 * self.c.n_used as u64);
+        if self.half {
+            self.bset(enc, "gather_h", b, &[(1, &w.ent), (2, &w.hh), (3, &w.hxh)]);
+            enc.dispatch_threads(size(d / 2, picks), size(64, 1));
+        } else {
+            self.bset(enc, "gather_b", b, &[(1, &w.ent), (2, &w.h), (3, &w.hx)]);
+            enc.dispatch_threads(size(d / 4, picks), size(64, 1));
+        }
+    }
+
+    /// The orders that put the batch's picks in the order of the experts (after `route2_b`).
+    fn lists_x(&self, enc: &ComputeCommandEncoderRef, b: &Bp) {
+        let (c, w) = (&self.c, &self.batch);
+        self.widths();
+        enc.set_compute_pipeline_state(&self.k["clear_b"]);
+        enc.set_buffer(1, Some(&w.cnt), 0);
+        enc.dispatch_threads(size(256, 1), size(64, 1));
+        self.bset(enc, "count_b", b, &[(1, &w.sel), (2, &w.cnt)]);
+        enc.dispatch_threads(size(c.n_used as u64, b.nt as u64), size(c.n_used as u64, 1));
+        self.bset(enc, "runs_b", b, &[(1, &w.cnt), (2, &w.runs), (3, &w.base), (4, &w.fill), (5, &w.cover)]);
+        enc.dispatch_thread_groups(size(1, 1), size(256, 1));
+        self.bset(enc, "fill_b", b, &[(1, &w.sel), (2, &w.fill), (3, &w.base), (4, &w.ent), (5, &w.pos)]);
+        enc.dispatch_threads(size(c.n_used as u64, b.nt as u64), size(c.n_used as u64, 1));
+    }
+
+    /// Each expert's matrix (`rows` rows) times the vectors of the tokens that picked it, the picks standing in
+    /// the experts' order: x and y are (buffer, floats a pick). An order for each width of run.
+    fn listed(&self, enc: &ComputeCommandEncoderRef, b: &Bp, w: &crate::ornith_gpu::Wt, rows: usize, x: (&Buffer, usize), y: (&Buffer, usize)) {
+        let bt = &self.batch;
+        for (k, (wide, most)) in self.widths().iter().enumerate() {
+            let p = Bp { ty: w.ty, rows: rows as u32, cols: w.cols as u32, xs: x.1 as u32, ys: y.1 as u32, pady: k as u32, ..*b };
+            let kernel = match (self.half, wide) {
+                (true, 128) => "gemm_l16_128", (true, 64) => "gemm_l16_64", (true, 32) => "gemm_l16_32", (true, 16) => "gemm_l16_16", (true, _) => "gemm_l16_8",
+                (false, 128) => "gemm_l32_128", (false, 64) => "gemm_l32_64", (false, 32) => "gemm_l32_32", (false, 16) => "gemm_l32_16", _ => "gemm_l32_8",
+            };
+            let xb = if self.half { self.twin(x.0).expect("a buffer with a 16-bit copy") } else { x.0 };
+            self.bset(enc, kernel, &p, &[(1, &w.buf), (2, &w.buf), (3, &self.f), (4, xb), (5, y.0), (6, &bt.cnt), (7, &bt.runs), (8, &bt.base)]);
+            // along the vectors: no more groups than this batch can have runs of this width
+            let across = (*most).min(if k == 0 { (b.nt as u64 * self.c.n_used as u64) / wide + self.c.n_exp as u64 } else { *most });
+            enc.dispatch_thread_groups(MTLSize { width: across, height: (rows as u64).div_ceil(64), depth: 1 }, size(128, 1));
+        }
+    }
+
     fn gemm_go(&self, enc: &ComputeCommandEncoderRef, p: &Bp, w: &Buffer, wf: &Buffer, x: &Buffer, y: &Buffer, experts: usize) {
         // rows to a group of threads: 64 with Metal 4's products (a last group may have fewer), else 32
         let tall = if self.tensor { 64 } else { 32 };
         assert!((self.tensor || p.rows % 32 == 0) && p.cols % 32 == 0, "a matrix the batch product cannot cut into its squares");
-        let kernel = if self.tensor && self.half { "gemm_h" } else { "gemm" };
+        let xh = if self.half { self.twin(x) } else { None };
+        if self.direct() && experts == 1 && p.flags & 2 == 0 && (!self.half || xh.is_some()) {
+            let x = xh.unwrap_or(x);
+            // as many vectors to a group as leaves the graphics processor enough groups to be busy with
+            let tall = (p.rows as u64).div_ceil(64);
+            let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+            // (measured: 64 on the M3 Ultra, 128 where the product is 16-bit, each only while it leaves ~200 groups)
+            let enough = env("KGPU_G").unwrap_or(200);
+            let widths: &[u64] = if self.half { &[128, 64] } else { &[64] };
+            let nrb = env("KGPU_NRB").unwrap_or_else(|| widths.iter().copied().find(|n| tall * (p.nt as u64).div_ceil(*n) >= enough).unwrap_or(32));
+            let kernel = match (self.half, nrb) {
+                (true, 128) => "gemm_d16_128", (true, 64) => "gemm_d16_64", (true, _) => "gemm_d16_32",
+                (false, 128) => "gemm_d32_128", (false, 64) => "gemm_d32_64", _ => "gemm_d32_32",
+            };
+            self.bset(enc, kernel, p, &[(1, w), (2, w), (3, wf), (4, x), (5, y)]);
+            enc.dispatch_thread_groups(MTLSize { width: (p.nt as u64).div_ceil(nrb), height: tall, depth: 1 }, size(128, 1));
+            return;
+        }
+        let wide = self.across() == 64;
+        let kernel = match (wide, self.tensor && self.half) { (true, true) => "gemmw_h", (true, false) => "gemmw", (false, true) => "gemm_h", _ => "gemm" };
         self.bset(enc, kernel, p, &[(1, w), (2, w), (3, wf), (4, x), (5, y), (6, &self.batch.cnt), (7, &self.batch.list), (8, &self.batch.table)]);
         // along the vectors: the batch's tokens in 32s, or (with lists) as many squares as the table can hold
-        let across = if experts > 1 { (p.nt as u64 * self.c.n_used as u64) / 32 + experts as u64 } else { (p.nt as u64).div_ceil(32) };
+        let v = self.across();
+        let across = if experts > 1 { (p.nt as u64 * self.c.n_used as u64) / v + experts as u64 } else { (p.nt as u64).div_ceil(v) };
         enc.dispatch_thread_groups(MTLSize { width: across, height: (p.rows as u64).div_ceil(tall), depth: 1 }, size(128, 1));
     }
 
@@ -1072,6 +1654,9 @@ impl Ornith {
         for l in &self.layers {
             self.norm_b(enc, &b, l.norm1);
             enc = seg.mark("norm_b");
+            if self.halve(enc, &w.h, nt * d) {
+                enc = seg.mark("half_b");
+            }
             if let (Some(qkv), Some(z), Some(alpha), Some(beta)) = (&l.qkv, &l.z, &l.alpha, &l.beta) {
                 let none = (0, 0, 0);
                 self.gemm(enc, &b, Some(qkv), none, (&w.h, d), (&w.raw, cd, 0), false);
@@ -1101,8 +1686,19 @@ impl Ornith {
                 self.bset(enc, "normgate_b", &Bp { f0: l.snorm, xs: di as u32, ..b }, &[(1, &w.o), (2, &w.z), (3, &self.f), (4, &w.y)]);
                 enc.dispatch_thread_groups(size(c.v_heads as u64, ntu), size(c.v_dim as u64, 1));
                 enc = seg.mark("normgate_b");
-                self.gemm(enc, &b, Some(&l.out), none, (&w.y, di), (&w.x, d, 0), true);
-                enc = seg.mark("products");
+                if self.halve(enc, &w.y, nt * di) {
+                    enc = seg.mark("half_b");
+                }
+                if self.direct() {
+                    self.gemm(enc, &b, Some(&l.out), none, (&w.y, di), (&w.h, d, 0), false);
+                    enc = seg.mark("products");
+                    self.bset(enc, "add_b", &b, &[(1, &w.h), (2, &w.x)]);
+                    enc.dispatch_threads(size((nt * d) as u64, 1), size(64, 1));
+                    enc = seg.mark("add_b");
+                } else {
+                    self.gemm(enc, &b, Some(&l.out), none, (&w.y, di), (&w.x, d, 0), true);
+                    enc = seg.mark("products");
+                }
             } else {
                 let (q, k, v) = (l.q.as_ref().unwrap(), l.k.as_ref().unwrap(), l.v.as_ref().unwrap());
                 let (none, qgs, kvs, hs) = ((0, 0, 0), c.n_head * 2 * c.hd, 2 * c.n_kv * c.hd, c.n_head * c.hd);
@@ -1141,12 +1737,26 @@ impl Ornith {
                     enc.dispatch_thread_groups(size(c.n_head as u64, ntu), size(1024, 1));
                     enc = seg.mark("attend_b");
                 }
-                self.gemm(enc, &b, Some(&l.out), none, (&w.mixed, hs), (&w.x, d, 0), true);
-                enc = seg.mark("products");
+                if self.halve(enc, &w.mixed, nt * hs) {
+                    enc = seg.mark("half_b");
+                }
+                if self.direct() {
+                    self.gemm(enc, &b, Some(&l.out), none, (&w.mixed, hs), (&w.h, d, 0), false);
+                    enc = seg.mark("products");
+                    self.bset(enc, "add_b", &b, &[(1, &w.h), (2, &w.x)]);
+                    enc.dispatch_threads(size((nt * d) as u64, 1), size(64, 1));
+                    enc = seg.mark("add_b");
+                } else {
+                    self.gemm(enc, &b, Some(&l.out), none, (&w.mixed, hs), (&w.x, d, 0), true);
+                    enc = seg.mark("products");
+                }
             }
             // the feed-forward
             self.norm_b(enc, &b, l.norm2);
             enc = seg.mark("norm_b");
+            if self.halve(enc, &w.h, nt * d) {
+                enc = seg.mark("half_b");
+            }
             self.gemm(enc, &b, None, (l.router, c.n_exp, d), (&w.h, d), (&w.rt, RT, 0), false);
             enc = seg.mark("products");
             self.bset(enc, "shgate_b", &Bp { f1: l.shgate, ys: RT as u32, ..b }, &[(1, &self.f), (2, &w.h), (3, &w.rt)]);
@@ -1155,7 +1765,36 @@ impl Ornith {
             self.bset(enc, "route2_b", &Bp { xs: RT as u32, ..b }, &[(1, &w.rt), (2, &w.sel), (3, &w.sw)]);
             enc.dispatch_thread_groups(size(ntu, 1), size(1024, 1));
             enc = seg.mark("route2_b");
-            if grouped {
+            if grouped && self.direct() {
+                // the picks in the experts' order, their vectors gathered so; then every expert's matrices once,
+                // for all who picked it, read and written in place
+                let (ff, per, picks) = (c.ff_exp, (c.n_used + 1) * c.ff_exp, (nt * c.n_used) as u64);
+                self.lists_x(enc, &b);
+                enc = seg.mark("lists_x");
+                self.gather(enc, &b);
+                enc = seg.mark("gather_b");
+                self.listed(enc, &b, &l.ge, ff, (&w.hx, d), (&w.gx, ff));
+                enc = seg.mark("experts: gate, listed");
+                self.listed(enc, &b, &l.ue, ff, (&w.hx, d), (&w.ux, ff));
+                enc = seg.mark("experts: up, listed");
+                self.gemm_x(enc, &b, &l.gs, ff, false, (&w.h, d, 0), (&w.g, per, ff));
+                enc = seg.mark("experts: gate, shared");
+                self.gemm_x(enc, &b, &l.us, ff, false, (&w.h, d, 0), (&w.u, per, ff));
+                enc = seg.mark("experts: up, shared");
+                let (kx, ks, ax, a_s) = if self.half { ("silu_mul_xh", "silu_mul_sh", &w.actxh, &w.acth) } else { ("silu_mul_x", "silu_mul_s", &w.actx, &w.act) };
+                self.bset(enc, kx, &b, &[(1, &w.gx), (2, &w.ux), (3, ax)]);
+                enc.dispatch_threads(size(picks * ff as u64, 1), size(64, 1));
+                self.bset(enc, ks, &b, &[(1, &w.g), (2, &w.u), (3, a_s)]);
+                enc.dispatch_threads(size(ff as u64, ntu), size(64, 1));
+                enc = seg.mark("silu_mul_b");
+                self.listed(enc, &b, &l.de, d, (&w.actx, ff), (&w.doutx, d));
+                enc = seg.mark("experts: down, listed");
+                self.gemm_x(enc, &b, &l.ds, d, false, (&w.act, per, ff), (&w.dout, (c.n_used + 1) * d, d));
+                enc = seg.mark("experts: down, shared");
+                self.bset(enc, "slotsum_x", &Bp { ys: RT as u32, ..b }, &[(1, &w.dout), (2, &w.sw), (3, &w.rt), (4, &w.x), (5, &w.doutx), (6, &w.pos)]);
+                enc.dispatch_threads(size(d as u64, ntu), size(64, 1));
+                enc = seg.mark("slotsum_b");
+            } else if grouped {
                 // who picked which expert; then every expert's matrices once, for all who picked it
                 let (ff, per) = (c.ff_exp, (c.n_used + 1) * c.ff_exp);
                 enc.set_compute_pipeline_state(&self.k["clear_b"]);
@@ -1165,26 +1804,39 @@ impl Ornith {
                 self.bset(enc, "group_b", &b, &[(1, &w.sel), (2, &w.cnt), (3, &w.list)]);
                 enc.dispatch_threads(size(c.n_used as u64, ntu), size(c.n_used as u64, 1));
                 enc = seg.mark("group_b");
-                enc.set_compute_pipeline_state(&self.k["tiles_b"]);
-                enc.set_buffer(1, Some(&w.cnt), 0);
-                enc.set_buffer(2, Some(&w.table), 0);
+                self.bset(enc, "tiles_b", &Bp { pady: self.across() as u32, ..b }, &[(1, &w.cnt), (2, &w.table)]);
                 enc.dispatch_thread_groups(size(1, 1), size(256, 1));
                 enc = seg.mark("tiles_b");
+                if prof && std::env::var("KGPU_FILL").is_ok() {
+                    // how full the experts' squares are (the lists are made by now: each order was waited for)
+                    let cnt = unsafe { std::slice::from_raw_parts(w.cnt.contents() as *const u32, 257) };
+                    let mut n = [0usize; 6]; // squares; with 1-3, 4-8, 9-16, 17-31, 32 vectors
+                    for e in 0..256 {
+                        let mut left = cnt[e] as usize;
+                        while left > 0 {
+                            let v = left.min(32);
+                            n[0] += 1;
+                            n[match v { 1..=3 => 1, 4..=8 => 2, 9..=16 => 3, 17..=31 => 4, _ => 5 }] += 1;
+                            left -= v;
+                        }
+                    }
+                    eprintln!("   squares {:4} (table says {:4}): with 1-3 vectors {:3}, 4-8 {:3}, 9-16 {:3}, 17-31 {:3}, full {:3}; experts picked {:3}", n[0], cnt[256], n[1], n[2], n[3], n[4], n[5], (0..256).filter(|e| cnt[*e] > 0).count());
+                }
                 self.gemm_x(enc, &b, &l.ge, ff, true, (&w.h, d, 0), (&w.g, per, ff));
-                enc = seg.mark("experts' products");
+                enc = seg.mark("experts: gate, listed");
                 self.gemm_x(enc, &b, &l.ue, ff, true, (&w.h, d, 0), (&w.u, per, ff));
-                enc = seg.mark("experts' products");
+                enc = seg.mark("experts: up, listed");
                 self.gemm_x(enc, &b, &l.gs, ff, false, (&w.h, d, 0), (&w.g, per, ff));
-                enc = seg.mark("experts' products");
+                enc = seg.mark("experts: gate, shared");
                 self.gemm_x(enc, &b, &l.us, ff, false, (&w.h, d, 0), (&w.u, per, ff));
-                enc = seg.mark("experts' products");
+                enc = seg.mark("experts: up, shared");
                 self.bset(enc, "silu_mul_b", &b, &[(1, &w.g), (2, &w.u), (3, &w.act)]);
                 enc.dispatch_threads(size((nt * per) as u64, 1), size(64, 1));
                 enc = seg.mark("silu_mul_b");
                 self.gemm_x(enc, &b, &l.de, d, true, (&w.act, per, ff), (&w.dout, (c.n_used + 1) * d, d));
-                enc = seg.mark("experts' products");
+                enc = seg.mark("experts: down, listed");
                 self.gemm_x(enc, &b, &l.ds, d, false, (&w.act, per, ff), (&w.dout, (c.n_used + 1) * d, d));
-                enc = seg.mark("experts' products");
+                enc = seg.mark("experts: down, shared");
                 self.bset(enc, "slotsum_b", &Bp { ys: RT as u32, ..b }, &[(1, &w.dout), (2, &w.sw), (3, &w.rt), (4, &w.x)]);
                 enc.dispatch_threads(size(d as u64, ntu), size(64, 1));
                 enc = seg.mark("slotsum_b");
@@ -1249,5 +1901,132 @@ impl<'a> Seg<'a> {
     fn finish(self) -> Vec<(&'static str, f64)> {
         self.send();
         self.times.unwrap_or_default()
+    }
+}
+
+impl Ornith {
+    /// For timing only (`kgpu <gguf> xbench`): the first layer's experts' gate matrices times made-up vectors,
+    /// as one plain matrix and through lists of several shapes, each five times in one go, the best of three.
+    pub fn bench_experts(&self) {
+        let (c, w) = (&self.c, &self.batch);
+        let l = &self.layers[0];
+        let (d, ff, per) = (c.d, c.ff_exp, (c.n_used + 1) * c.ff_exp);
+        // SAFETY: the buffers have room for BATCH tokens, and the graphics processor is not at work
+        let h = unsafe { std::slice::from_raw_parts_mut(w.h.contents() as *mut f32, BATCH * d) };
+        for (i, v) in h.iter_mut().enumerate() {
+            *v = (i.wrapping_mul(2654435761) % 1000) as f32 / 1000.0 - 0.5;
+        }
+        objc::rc::autoreleasepool(|| {
+            let cb = self.queue.new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            self.halve(enc, &w.h, BATCH * d);
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+        });
+        let time = |name: &str, madds: f64, f: &dyn Fn(&ComputeCommandEncoderRef)| {
+            let mut best = f64::MAX;
+            for _ in 0..3 {
+                objc::rc::autoreleasepool(|| {
+                    let cb = self.queue.new_command_buffer();
+                    let enc = cb.new_compute_command_encoder();
+                    for _ in 0..5 {
+                        f(enc);
+                    }
+                    enc.end_encoding();
+                    let t = std::time::Instant::now();
+                    cb.commit();
+                    cb.wait_until_completed();
+                    best = best.min(t.elapsed().as_secs_f64() / 5.0);
+                });
+            }
+            println!("{:74} {:7.2} ms {:6.0} thousand million multiply-adds a second", name, best * 1e3, madds / best / 1e9);
+        };
+        let per_pick = (ff * d) as f64;
+        // one plain matrix: the first eight experts' rows, every token through all of them (full squares, each
+        // row read by every 32 tokens)
+        for (ex, nt) in [(8usize, 1024usize), (8, 1602), (8, 474), (8, 200), (1, 1602), (1, 474), (1, 200), (1, 100)] {
+            let p = Bp { ty: l.ge.ty, rows: (ex * ff) as u32, cols: d as u32, xs: d as u32, ys: per as u32, ..self.bp(0, nt) };
+            time(&format!("plain, {ex} experts' rows as one matrix, {nt} tokens"), nt as f64 * ex as f64 * per_pick, &|enc| self.gemm_go(enc, &p, &l.ge.buf, &self.f, &w.h, &w.g, 1));
+        }
+        if std::env::var("KGPU_PLAIN").is_ok() {
+            return;
+        }
+        let lists = |nt: usize, pick: &dyn Fn(usize, usize) -> u32| -> (usize, usize) {
+            let sel = unsafe { std::slice::from_raw_parts_mut(w.sel.contents() as *mut u32, BATCH * 16) };
+            for t in 0..nt {
+                for s in 0..c.n_used {
+                    sel[t * 16 + s] = pick(t, s);
+                }
+            }
+            let b = self.bp(0, nt);
+            objc::rc::autoreleasepool(|| {
+                let cb = self.queue.new_command_buffer();
+                let enc = cb.new_compute_command_encoder();
+                enc.set_compute_pipeline_state(&self.k["clear_b"]);
+                enc.set_buffer(1, Some(&w.cnt), 0);
+                enc.dispatch_threads(size(256, 1), size(64, 1));
+                self.bset(enc, "group_b", &b, &[(1, &w.sel), (2, &w.cnt), (3, &w.list)]);
+                enc.dispatch_threads(size(c.n_used as u64, nt as u64), size(c.n_used as u64, 1));
+                self.bset(enc, "tiles_b", &Bp { pady: self.across() as u32, ..b }, &[(1, &w.cnt), (2, &w.table)]);
+                enc.dispatch_thread_groups(size(1, 1), size(256, 1));
+                enc.end_encoding();
+                cb.commit();
+                cb.wait_until_completed();
+            });
+            let cnt = unsafe { std::slice::from_raw_parts(w.cnt.contents() as *const u32, 257) };
+            (cnt[256] as usize, (0..256).filter(|e| cnt[*e] > 0).count())
+        };
+        let listed = |what: &str, nt: usize, pick: &dyn Fn(usize, usize) -> u32| {
+            let (squares, experts) = lists(nt, pick);
+            let b = self.bp(0, nt);
+            time(&format!("lists, {what}: {nt} tokens, {squares} squares of {experts} experts"), (nt * c.n_used) as f64 * per_pick, &|enc| self.gemm_x(enc, &b, &l.ge, ff, true, (&w.h, d, 0), (&w.g, per, ff)));
+        };
+        let n = c.n_used;
+        listed("every expert 32 vectors", 1024, &|t, s| ((t * n + s) % 256) as u32);
+        listed("every expert 64 vectors", 2048, &|t, s| ((t * n + s) % 256) as u32);
+        listed("every expert 16 vectors", 512, &|t, s| ((t * n + s) % 256) as u32);
+        listed("every expert 8 vectors", 256, &|t, s| ((t * n + s) % 256) as u32);
+        listed("every expert 3 vectors", 96, &|t, s| ((t * n + s) % 256) as u32);
+        listed("every expert 1 vector", 32, &|t, s| ((t * n + s) % 256) as u32);
+        listed("32 experts only, 400 vectors each", 1600, &|t, s| ((t * n + s) % 32) as u32);
+        // picks as a real question's fall: unevenly (a token's eight among 256, some experts liked more)
+        let uneven = |t: usize, s: usize| -> u32 {
+            let r = (t as u64 * 8 + s as u64 + 1).wrapping_mul(0x9E3779B97F4A7C15) >> 40;
+            let u = (r % 65536) as f64 / 65536.0;
+            (((u * u) * 31.0) as u32 * 8 + s as u32) % 256
+        };
+        listed("unevenly, as a question's", 1602, &uneven);
+        if !self.direct() {
+            return;
+        }
+        let in_place = |what: &str, nt: usize, pick: &dyn Fn(usize, usize) -> u32| {
+            let sel = unsafe { std::slice::from_raw_parts_mut(w.sel.contents() as *mut u32, BATCH * 16) };
+            for t in 0..nt {
+                for s in 0..c.n_used {
+                    sel[t * 16 + s] = pick(t, s);
+                }
+            }
+            let b = self.bp(0, nt);
+            objc::rc::autoreleasepool(|| {
+                let cb = self.queue.new_command_buffer();
+                let enc = cb.new_compute_command_encoder();
+                self.lists_x(enc, &b);
+                self.gather(enc, &b);
+                enc.end_encoding();
+                cb.commit();
+                cb.wait_until_completed();
+            });
+            let runs = unsafe { std::slice::from_raw_parts(w.runs.contents() as *const u32, 4) };
+            let said: Vec<String> = self.widths().iter().enumerate().map(|(k, (wide, _))| format!("{} of {wide}", runs[k])).collect();
+            time(&format!("in place, {what}: {nt} tokens, runs: {}", said.join(", ")), (nt * c.n_used) as f64 * per_pick, &|enc| self.listed(enc, &b, &l.ge, ff, (&w.hx, d), (&w.gx, ff)));
+        };
+        in_place("every expert 32 vectors", 1024, &|t, s| ((t * n + s) % 256) as u32);
+        in_place("every expert 64 vectors", 2048, &|t, s| ((t * n + s) % 256) as u32);
+        in_place("every expert 16 vectors", 512, &|t, s| ((t * n + s) % 256) as u32);
+        in_place("every expert 3 vectors", 96, &|t, s| ((t * n + s) % 256) as u32);
+        in_place("every expert 1 vector", 32, &|t, s| ((t * n + s) % 256) as u32);
+        in_place("32 experts only, 400 vectors each", 1600, &|t, s| ((t * n + s) % 32) as u32);
+        in_place("unevenly, as a question's", 1602, &uneven);
     }
 }
