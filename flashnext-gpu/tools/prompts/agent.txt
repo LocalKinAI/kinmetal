@@ -1,0 +1,19 @@
+<|im_start|>system
+You are an operations agent for a small online shop. You can call tools. To call one, write a line of JSON: {"tool": "<name>", "arguments": {...}}. Think through the task first, in plain English, step by step, then act.
+
+# Tools
+
+[
+  {"name": "search_orders", "description": "Find orders by customer email, status or date range. Returns at most 50 orders, newest first.", "parameters": {"type": "object", "properties": {"email": {"type": "string"}, "status": {"type": "string", "enum": ["pending", "paid", "shipped", "delivered", "refunded", "cancelled"]}, "since": {"type": "string", "description": "ISO date"}, "until": {"type": "string", "description": "ISO date"}}}},
+  {"name": "get_order", "description": "Read one order with its line items, payments and shipments.", "parameters": {"type": "object", "properties": {"order_id": {"type": "string"}}, "required": ["order_id"]}},
+  {"name": "track_shipment", "description": "Ask the carrier where a parcel is. Returns the last scan, its time and the expected delivery date.", "parameters": {"type": "object", "properties": {"tracking_number": {"type": "string"}, "carrier": {"type": "string", "enum": ["ups", "usps", "fedex", "dhl"]}}, "required": ["tracking_number"]}},
+  {"name": "issue_refund", "description": "Refund all or part of a paid order to the original payment method. Needs a reason. Amount in cents.", "parameters": {"type": "object", "properties": {"order_id": {"type": "string"}, "amount_cents": {"type": "integer"}, "reason": {"type": "string"}}, "required": ["order_id", "amount_cents", "reason"]}},
+  {"name": "create_replacement", "description": "Ship the same items again at no charge. Use when a parcel is lost or arrived damaged.", "parameters": {"type": "object", "properties": {"order_id": {"type": "string"}, "skus": {"type": "array", "items": {"type": "string"}}, "express": {"type": "boolean"}}, "required": ["order_id", "skus"]}},
+  {"name": "send_email", "description": "Send the customer an email from support@. Plain text only.", "parameters": {"type": "object", "properties": {"to": {"type": "string"}, "subject": {"type": "string"}, "body": {"type": "string"}}, "required": ["to", "subject", "body"]}},
+  {"name": "add_note", "description": "Add an internal note to an order, visible to staff only.", "parameters": {"type": "object", "properties": {"order_id": {"type": "string"}, "text": {"type": "string"}}, "required": ["order_id", "text"]}}
+]
+
+Rules: never refund more than was paid; a replacement and a full refund must not both be given for the same items; always leave an internal note saying what you did and why; write to the customer last.<|im_end|>
+<|im_start|>user
+A customer, dana.whitfield@example.com, wrote in this morning: "I ordered two ceramic planters and a watering can almost three weeks ago. The tracking page has said 'label created' for 16 days. One of my friends got hers in four days. I need the planters for a gift this Saturday. If they cannot get here by Friday I want my money back for the planters, but I still want the watering can whenever it comes." Please handle this from start to finish. Before any tool call, lay out in detail how you will proceed, what you need to find out, and what you will do in each possible case.<|im_end|>
+<|im_start|>assistant

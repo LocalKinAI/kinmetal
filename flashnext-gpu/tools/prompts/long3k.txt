@@ -1,0 +1,217 @@
+<|im_start|>system
+You are a careful technical reader.<|im_end|>
+<|im_start|>user
+Read these notes, then answer the question after them.
+
+# Models bigger than the machine
+
+A mixture of experts the GPU cannot hold, from host memory, from the SSD, and across two machines — part of [kinfer](../README.md).
+
+## One model on two machines
+
+A model can take a second machine's GPU for some of its layers, through
+llama.cpp's RPC backend. With two Macs on a Thunderbolt cable, neither needs an
+address:
+
+```bash
+# on the Mac lending its GPU
+kinfer worker
+
+# on the other: a model that does not fit here borrows the worker; one that fits stays here
+kinfer run Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S
+```
+
+`kinfer worker` listens on its end of the Thunderbolt Bridge, and answers a
+question broadcast on the bridge — never Wi-Fi or the LAN. `kinfer run` starts
+its daemon with `-peers auto`: when a model does not fit this GPU (with the room
+placement keeps for its context), the daemon asks over the cable, borrows the
+workers that answer, and gives them only the layers that do not fit here
+(see [Split by itself](#split-by-itself)). A model that fits never connects — a
+layer behind the cable costs every token a round trip, and a worker serves one
+machine at a time. With no worker answering, or one lent to another machine (it
+must answer a hello within 2 s), the model stays here, its experts in host
+memory as placement decides. On the MacBook Pro, Flash-Next found the box's
+worker in 0.3 s and decoded at 44.4 tok/s; with the worker busy it stayed on the
+laptop at 26.5.
+
+The worker can be started from the Mac that borrows it, over ssh, with the
+user name on the other Mac alone — kinfer finds that Mac at the other end of
+the cable by the IPv6 all-nodes address every Mac answers, takes its host key
+the first time, and starts the worker there in the background, where it lasts
+until that Mac restarts:
+
+```bash
+kinfer worker -on jackysub          # the Mac at the other end of the cable, as user jackysub
+kinfer worker -on jackysub -stop    # and stop it
+kinfer worker -on jackysub@studio.local   # or any Mac ssh reaches
+```
+
+It needs Remote Login on that Mac, and kinfer there of the same release; ssh
+asks for that Mac's password unless this one's key is in its authorized_keys
+(`ssh-copy-id` once). `kinfer stop` stops the daemon `kinfer run` started, and
+leaves the serve `kinfer install` keeps running to `kinfer uninstall`.
+
+`-peers none` (or `KINFER_PEERS=none` in the shell's profile) keeps `run` on
+this machine; `-peers host:port` names workers by hand, as for a USB link or
+another network. `serve` borrows nothing unless told: `serve -peers auto` finds
+workers the same way, `serve -peers 169.254.85.249:50052` names them. A daemon
+already running is used as it is, unless the run asked for peers it does not
+borrow; then the run says how to stop it, since using it would load the model
+somewhere other than asked.
+
+The worker is kinfer itself, not llama.cpp's `rpc-server`, because both ends
+must be the same llama.cpp build — the protocol went from 7 to 8 between b11175
+and b11998 — and one binary on both machines cannot disagree with itself; a
+worker of another version is refused at the hello rather than aborting the
+process. The protocol has no authentication, so a worker belongs on the cable
+between the two machines, never on a LAN address: by default the Thunderbolt
+Bridge's, otherwise `-addr` given by hand (127.0.0.1 for this machine alone).
+The worker keeps every tensor it is sent in `~/.kinfer/rpc-cache`, by hash, so a
+model's second load sends hashes instead of weights. Both ends probe a silent
+connection after 10 s: a borrower killed with its connection open freed the
+worker in 15 s, where TCP alone takes two hours.
+
+Measured with Qwen3.8-Flash-Next IQ3_S between the box (M3 Ultra) and a MacBook
+Pro (M5 Max), joined by a USB-C cable that negotiated USB 2.0 — 1.2 ms round
+trip, 343 Mb/s:
+
+| | box alone | 2 layers on the laptop | 8 layers on the laptop |
+|---|---:|---:|---:|
+| model on the box | 50.7 GiB | 48.8 GiB | 42.6 GiB |
+| first load | — | — | 248 s (8 GB over USB) |
+| next load, from the worker's cache | — | 7.1 s | 21.9 s |
+| decode | 44.5 tok/s | 26.3 tok/s | 23.7 tok/s |
+| a 7,016-token prompt | 666 tok/s | 284 tok/s | 283 tok/s |
+
+Two layers cost almost as much as eight, and reading a prompt is the cable's
+bandwidth, the same however the layers are split.
+
+### Over Thunderbolt 5, and the GPU that waits
+
+A Thunderbolt 5 cable between the same two machines (Thunderbolt Bridge, 80
+Gb/s) moves 57–68 Gb/s each way over TCP, two hundred times the USB link. A
+round trip still takes about 0.3 ms, as it does over USB: that is the TCP stack
+at both ends, not the wire. The same model, v0.1.0 in the first two columns, the
+patched libraries in the third:
+
+| | USB 2.0 | Thunderbolt 5 | Thunderbolt 5, GPUs kept warm |
+|---|---:|---:|---:|
+| box, 8 layers (8.3 GB) on the laptop: load | 25.6 s (from the worker's cache) | 15.5 s (no cache) | 34.7 s (no cache) |
+| decode | 22.7 tok/s | 25.1 tok/s | 42.3 tok/s |
+| a 7,016-token prompt | 285 tok/s | 850 tok/s | 850 tok/s |
+| laptop, placed by itself (17 GB on the box): load | 475 s\* | 54 s (no cache) | 56 s (no cache) |
+| decode | 25.6 tok/s\* | 28.9 tok/s | 43.6 tok/s |
+| a 7,016-token prompt | 254 tok/s\* | 1,403 tok/s | 1,274 tok/s |
+
+\* The day before, with an earlier build and `-split 0.32,0.68` (15.8 GB on the
+box); over Thunderbolt that split decoded as fast as placement's.
+
+The box alone decodes at 44.1 tok/s and reads the prompt at 777.
+
+The bandwidth fixed loading and prompts, and barely moved decode. Decode was
+never the cable's: a token crosses it in two waits (the asynchronous commands
+before them cost about 0.1 ms each), and the rest of the time went to the GPUs.
+Each waits while the other computes its layers, and macOS lowers an idle GPU's
+clock within milliseconds — the laptop's 8 layers took 6 ms a token at the
+start of a reply and 11–14 ms twenty tokens in. The patched libraries
+(`scripts/build-libs.sh`) keep a GPU busy with a tiny kernel, one SIMD group for
+about 50 µs at a time on a queue of its own, for a second after each graph it
+computes; a worker and a `serve -peers` turn it on, and `GGML_METAL_WARM_MS`
+overrides the window (0 is off). With the release libraries a split decodes as
+in the middle column. On the box alone it is worth 4% (45.5 against 43.8 tok/s),
+so a single machine leaves it off.
+
+A model with experts in host memory is never kept warm. The MoE cache waits on
+the GPU several times a layer, and on the MacBook Pro a GPU kept busy by anything
+else — the keep-warm kernel, or the same kernel from another process — made
+those waits long: Flash-Next with 27 layers' experts on the host decoded at 1
+tok/s instead of 30, and its reads from the SSD waited 34.5 s in all instead of
+4.2. On the box host experts lost nothing to it (25.2 against 25.1 tok/s), but
+the rule is the same on both. A worker keeps its GPU warm regardless, so a
+machine that runs a worker should not also serve a model with host experts.
+
+llama.cpp's RPC can also use RDMA over Thunderbolt, negotiated at connect, which
+would shorten the two waits. It is off on both machines here (`rdma_ctl status`);
+turning it on is done from macOS Recovery, and llama.cpp's RPC README says the
+address must be on the Thunderbolt interface itself, not a bridge.
+
+A Mac with its firewall on can hold a new worker's incoming connections until the
+program is allowed — on the MacBook Pro they sat unanswered until `kinfer` showed
+up as permitted in the firewall's list (System Settings › Network › Firewall ›
+Options).
+
+### Split by itself
+
+Given `-peers` and no `-split`, kinfer splits the model itself, from the header
+and every device's free memory: this machine keeps what it can hold with the room
+placement keeps (see [Placed by itself](#placed-by-itself)); each peer in turn
+takes the next of the first layers only while the rest would not fit here,
+keeping 2 GiB and a pass's activations of its own free; what still does not fit
+stays in this machine's host memory — the routed experts of its own last layers,
+with a GPU cache. A model that fits here leaves the peers nothing: a layer behind
+the cable costs every token a round trip.
+
+llama.cpp left to itself splits by free memory, and sizing measured only this
+machine. On the box with the laptop as its peer, that put 16 of Flash-Next's
+layers (15.5 GiB) on the laptop with their share of a context sized from the
+box's memory — 7.7 GiB of KV cache and a 35.5 GiB compute buffer, 59 GiB on a
+40 GiB GPU. The laptop ran out of memory on the first prompt, its worker
+aborted, and the server with it. `-place=false` still does that; `-split` still
+chooses by hand.
+
+Over the same USB 2.0 cable, Flash-Next IQ3_S, the 7,753-token prompt and three
+200-token replies, the same reply from every row that answered:
+
+| this machine | peer | placed | prompt | decode |
+|---|---|---|---:|---:|
+| box | laptop | nothing on the laptop | 729 tok/s | 43 tok/s |
+| box | laptop | llama.cpp's split (`-place=false`): 16 layers on the laptop | — | — (the laptop ran out of memory) |
+| box | — | — | 748 tok/s | 43 tok/s |
+| laptop | box | layers 0-17 on the box | 258 tok/s | 23 tok/s |
+| laptop | — | 28 layers' experts in host memory | 720 tok/s | 28 tok/s |
+
+On this cable the laptop's own SSD beats the box's GPU. kinfer still uses the
+peers it is given, so leave them out where the link is this slow; whether a
+Thunderbolt 5 link turns that round is the next measurement.
+
+## A mixture of experts that does not fit: experts in host memory
+
+A token uses a few experts per layer — 10 of Flash-Next's 512 — so a model too
+big for the GPU can leave some layers' routed experts in host memory, mapped
+from the file, and the CPU computes them; llama.cpp b11998 can also keep the ones
+in use in a GPU cache (`llama-moe-cache.cpp`), so only a miss is copied:
+
+```bash
+kinfer serve -host-experts 12                  # the first 12 layers' experts stay on the host
+kinfer serve -host-experts 12 -moe-cache 4096  # and 4 GiB of GPU memory caches the ones in use
+kinfer serve -host-experts -1 -moe-cache 16384 # every layer's
+```
+
+Measured on the box with Qwen3.8-Flash-Next IQ3_S (48 GB of experts), one slot:
+decode is the third of three 200-token replies, by when a cache is warm; the
+prompt is 2,116 tokens.
+
+| experts on the host | GPU cache | decode | prompt | decode hit rate | GPU memory used |
+|---|---:|---:|---:|---:|---:|
+| none | — | 44.2 tok/s | 770 tok/s | — | 52.3 GiB |
+| 12 of 48 layers (11 GB) | — | 29.6 | 566 | — | 41.6 GiB |
+| 12 of 48 layers | 4 GiB | 32.7 | 511 | 89% | 45.6 GiB |
+| all | — | 14.6 | 235 | — | 5.5 GiB |
+| all | 8 GiB (17%) | 16.8 | 233 | 81% | 13.5 GiB |
+| all | 16 GiB (34%) | 19.9 | 211 | 94% | 21.5 GiB |
+| all | 48 GiB (every expert) | 22.2 | 60 | 98% | 52.4 GiB |
+
+The last row is the one to read. With every expert in the cache and almost every
+lookup a hit, decode is half of what the same weights do on the GPU directly: the
+cache stops at every layer to ask the host which experts the router chose, and a
+prompt's large batches copy experts out of it wholesale. It was built for a card
+with its own VRAM behind PCIe, where host memory is far away. On Apple Silicon
+host memory *is* the GPU's memory, and the cache only adds the copying.
+
+So on a Mac: a model that fits keeps every expert on the GPU. One that does not
+puts the fewest layers' experts on the host (`-host-experts N`), where the CPU
+computes them from the page cache; a small cache on top buys about a tenth more
+decode for a tenth less prompt speed. The host experts are
+
+Question: in three sentences, what do these notes say about running a model larger than the machine's memory?<|im_end|>
+<|im_start|>assistant

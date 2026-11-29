@@ -1,0 +1,69 @@
+<|im_start|>system
+You are a careful Python engineer. Reply with code and short comments only.<|im_end|>
+<|im_start|>user
+Here is a module of a small inventory service. Extend it: add a `Warehouse` class that owns several `Shelf` objects, supports moving stock between shelves with validation, a method that reports every item below its reorder level, and a JSON round trip (`to_json` / `from_json`). Then write pytest tests for the new class. Write the complete code.
+
+```python
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Dict, Iterable, List, Optional
+
+
+class InventoryError(Exception):
+    """Raised when a stock operation cannot be carried out."""
+
+
+@dataclass(frozen=True)
+class Item:
+    sku: str
+    name: str
+    unit_weight_kg: float
+    reorder_level: int = 10
+
+    def __post_init__(self) -> None:
+        if not self.sku or not self.sku.isalnum():
+            raise InventoryError(f"bad sku: {self.sku!r}")
+        if self.unit_weight_kg <= 0:
+            raise InventoryError("an item must weigh something")
+
+
+@dataclass
+class Shelf:
+    code: str
+    max_weight_kg: float
+    stock: Dict[str, int] = field(default_factory=dict)
+    items: Dict[str, Item] = field(default_factory=dict)
+
+    def weight(self) -> float:
+        return sum(self.items[sku].unit_weight_kg * n for sku, n in self.stock.items())
+
+    def add(self, item: Item, count: int) -> None:
+        if count <= 0:
+            raise InventoryError("count must be positive")
+        extra = item.unit_weight_kg * count
+        if self.weight() + extra > self.max_weight_kg:
+            raise InventoryError(f"shelf {self.code} cannot carry {extra:.1f} kg more")
+        self.items[item.sku] = item
+        self.stock[item.sku] = self.stock.get(item.sku, 0) + count
+
+    def remove(self, sku: str, count: int) -> Item:
+        have = self.stock.get(sku, 0)
+        if count <= 0 or count > have:
+            raise InventoryError(f"cannot take {count} of {sku} from {self.code}: {have} there")
+        self.stock[sku] = have - count
+        item = self.items[sku]
+        if self.stock[sku] == 0:
+            del self.stock[sku]
+            del self.items[sku]
+        return item
+
+    def low(self) -> List[str]:
+        return sorted(sku for sku, n in self.stock.items() if n < self.items[sku].reorder_level)
+
+
+def total_units(shelves: Iterable[Shelf], sku: Optional[str] = None) -> int:
+    return sum(n for s in shelves for k, n in s.stock.items() if sku is None or k == sku)
+```<|im_end|>
+<|im_start|>assistant

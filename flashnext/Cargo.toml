@@ -1,0 +1,16 @@
+# The groundwork for kinMetal's second model, Flash-Next (family qwen4exp): the file read, every kind of weight
+# decoded as llama.cpp decodes it, and a reference to check a model part against. A crate by itself (its own
+# workspace, nothing depended on): the engine's crates are not touched by it.
+[package]
+name = "flashnext"
+version = "0.0.1"
+edition = "2021"
+
+[[bin]]
+name = "fnref"
+path = "src/main.rs"
+
+[workspace]
+
+[profile.release]
+opt-level = 3
