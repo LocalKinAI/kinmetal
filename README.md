@@ -24,7 +24,7 @@ releases, no license yet.
 - `flashnext-gpu/`: the engine. Dense weights on the GPU; the 50 GB of routed experts in an arena of
   slots read with `pread` past the cache as tokens ask for them: 24 GB on the 48 GB laptop (half the
   machine's memory), and where every expert fits in 60% of the memory room for all of them (52 GB on
-  the 96 GB Mac Studio), read in while the server has nothing to do. A token is written in one command
+  the 96 GB Mac Studio), all read in before the server's first question. A token is written in one command
   buffer where every expert has room (a few where they do not), the router on the GPU with a slot map,
   a mix's small steps inside its products; a prompt is read a block at a time with Metal 4 matrix
   products (16-bit on an M5's own units), its experts by tiles of 32, 16 and 8 of a stretch of up to

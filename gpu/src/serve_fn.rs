@@ -308,6 +308,19 @@ pub fn serve(path: &str, port: u16) {
     }
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) | 1;
     let mut s = Server { e, tk, marks: [None, None], hold: None, seed };
+    // Where the arena has room for every expert they are all read in before the first question (the box: 52 GB, a
+    // few seconds): kinfer asks its questions one after another as soon as the engine answers, and replies written
+    // while their experts were still on the SSD were slower than llama.cpp's, which reads them all as it loads
+    // (a story through kinfer 38.5 tok/s against 44.7). KGPU_WARM=0: read as they are asked for.
+    let warm_on = std::env::var("KGPU_WARM").map_or(true, |v| v != "0");
+    let tw = Instant::now();
+    let mut warmed = 0;
+    while warm_on && s.e.warm_layer() {
+        warmed += 1;
+    }
+    if warmed > 0 {
+        eprintln!("kinmetal: every expert read in ({} blocks) in {:.1} s", warmed, tw.elapsed().as_secs_f64());
+    }
     let listener = TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|err| panic!("port {port}: {err}"));
     let bytes = (4.6e9 + gb * 1e9) as u64;
     eprintln!(
@@ -327,11 +340,8 @@ pub fn serve(path: &str, port: u16) {
         }
     });
     let mut waiting: VecDeque<Job> = VecDeque::new();
-    // (where the arena has room for every expert they are read in while nothing is asked, a block at a time)
-    let mut warm = std::env::var("KGPU_WARM").map_or(true, |v| v != "0");
     loop {
-        let tick = if warm { std::time::Duration::from_millis(20) } else { std::time::Duration::from_secs(5) };
-        match asked.recv_timeout(tick) {
+        match asked.recv_timeout(std::time::Duration::from_secs(5)) {
             Ok(a) => {
                 let mut said = vec![a];
                 while let Ok(a) = asked.try_recv() {
@@ -353,11 +363,7 @@ pub fn serve(path: &str, port: u16) {
                     }
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if warm && waiting.is_empty() && s.hold.is_none() {
-                    warm = s.e.warm_layer();
-                }
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
         // a client that chooses and has said nothing for a minute has gone

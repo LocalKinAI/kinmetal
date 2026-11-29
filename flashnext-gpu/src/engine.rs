@@ -248,7 +248,7 @@ impl<'a> Engine<'a> {
 
     /// Where the arena has room for every expert: the experts of the first block not yet all in it read in, and
     /// waited for (about 1 GB, a fifth of a second on the box's SSD). True while there was something to read.
-    /// For a server's idle moments: the experts a conversation will want are then there before it wants them.
+    /// For a server before its first question: the experts a conversation will want are then there before it wants them.
     pub fn warm_layer(&mut self) -> bool {
         if !self.arena.classes.iter().all(|c| c.n >= 512 * c.layers) {
             return false;
