@@ -16,7 +16,7 @@ constant uint KIND_C [[function_constant(0)]];
 struct GD {
     uint kind, rows, rowb, cols;     // the matrix: its kind, rows, bytes to a row, numbers to a row (a multiple of 32)
     uint nt, xoff, xs, ooff;         // tokens; where the first one's vector begins and how far apart they lie; where the first result begins
-    uint os, pad0, pad1, pad2;       // how far apart the tokens' results lie (all in floats)
+    uint os, kper, pad1, pad2;       // how far apart the tokens' results lie (all in floats); kper: a row's numbers each group of a split takes (0: no split)
 };
 
 // 16 weights of a row, from its number k (a multiple of 16), as the numbers they stand for: what kernels.metal's
@@ -165,7 +165,9 @@ static inline void gemm_d(constant GD &p, const device uchar *W, device T *x, de
         mpp::tensor_ops::matmul2d_descriptor(NRB, NRA, NK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
         execution_simdgroups<4>> mm;
     auto cT = mm.template get_destination_cooperative_tensor<decltype(tB0), decltype(tA), float>();
-    for (uint k0 = 0; k0 < p.cols; k0 += NK) {
+    // (a split: this group's part of the row, tg.z of them; its sums to the parts' room, where `ksum` adds them)
+    uint kb = p.kper != 0u ? tg.z * p.kper : 0u, ke = p.kper != 0u ? min(p.cols, kb + p.kper) : p.cols;
+    for (uint k0 = kb; k0 < ke; k0 += NK) {
         float4 w[4] = {float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f)};
         if (rlive) w16(KIND_OF(p.kind), W, row, k0 + rpart, w);
         threadgroup T *a = sa + rmine * NK + rpart;
@@ -176,6 +178,12 @@ static inline void gemm_d(constant GD &p, const device uchar *W, device T *x, de
         auto tBv = tensor(xb + k0, dextents<int32_t, 2>(NK, tileN), array<int, 2>({1, int(p.xs)}));
         mm.run(tBv, tA, cT);
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (p.kper != 0u) {
+        device float *yp = y + (ulong(tg.z) * p.nt + col0) * p.rows + row0;
+        auto tP = tensor(yp, dextents<int32_t, 2>(tileM, tileN), array<int, 2>({1, int(p.rows)}));
+        cT.store(tP);
+        return;
     }
     device float *yb = y + p.ooff + col0 * p.os + row0;
     auto tD = tensor(yb, dextents<int32_t, 2>(tileM, tileN), array<int, 2>({1, int(p.os)}));
@@ -195,6 +203,17 @@ GEMM_D(gemm_d64, float, 64)
 GEMM_D(gemm_d32h, half, 32)
 GEMM_D(gemm_d64h, half, 64)
 GEMM_D(gemm_d128h, half, 128)
+
+// a split product's parts added: for each token and row, the sum of its `splits` parts, where the product's result belongs
+struct KS { uint rows, nt, splits, ooff, os, pad0, pad1, pad2; };
+kernel void ksum(constant KS &p [[buffer(0)]], const device uint *flag [[buffer(30)]], const device float *part [[buffer(1)]], device float *y [[buffer(2)]],
+                 uint i [[thread_position_in_grid]]) {
+    if (flag[0] != 0u || i >= p.rows * p.nt) return;
+    uint tk = i / p.rows, r = i % p.rows;
+    float s = 0.0f;
+    for (uint z = 0; z < p.splits; z++) s += part[(ulong(z) * p.nt + tk) * p.rows + r];
+    y[p.ooff + ulong(tk) * p.os + r] = s;
+}
 
 // the 16-bit copy of floats that a 16-bit product reads: n of them, from xoff on
 struct TH { uint n, xoff, pad0, pad1; };
@@ -259,8 +278,10 @@ kernel void NAME(constant GE &p [[buffer(0)]], const device uint *flag [[buffer(
     if (flag[0] != 0u) return; \
     gemm_e<T, NRB>(p, A, tiles, x, y, tg, t, sa); \
 }
+GEMM_E(gemm_e8, float, 8)
 GEMM_E(gemm_e16, float, 16)
 GEMM_E(gemm_e32, float, 32)
+GEMM_E(gemm_e8h, half, 8)
 GEMM_E(gemm_e16h, half, 16)
 GEMM_E(gemm_e32h, half, 32)
 GEMM_E(gemm_e64h, half, 64)

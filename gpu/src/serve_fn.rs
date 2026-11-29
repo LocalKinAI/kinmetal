@@ -40,12 +40,17 @@ const CONTEXT: usize = 32768;
 /// The arena's size in GB: what the graphics processor has free less the dense weights, the conversation's
 /// room, the buffers a prompt is read in and a margin; at most half the machine's memory (on the 48 GB MacBook
 /// Pro a larger arena left 0.2 GB free) and no more than every expert needs. KGPU_ARENA_GB says it outright.
-fn arena_gb(g: &Gpu, ncap: usize) -> (f64, f64) {
+fn arena_gb(g: &Gpu, ncap: usize, whole: f64) -> (f64, f64) {
     let (free, _) = flashnext_gpu::run::gpu_free(g);
     // (half the memory in GiB, as GB of arena: 24 on the 48 GiB MacBook Pro, the size measured there)
     let ram = crate::ornith_gpu::memory() as f64 / (1u64 << 30) as f64;
     let room = free - 4.6 - ncap as f64 * 61_000.0 / 1e9 - 3.5 - 2.0;
-    let gb = std::env::var("KGPU_ARENA_GB").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(room.min(ram * 0.5).min(54.0));
+    // Where every expert fits within 60% of the memory (the line Strata settled on after its panics; the box's
+    // 96 GiB: 52 GB of experts), room for all of them: none is ever read twice, a token is one command buffer,
+    // and the idle moments read them all in.
+    let all = whole + 0.1;
+    let auto = if all <= room.min(ram * 0.6) { all } else { room.min(ram * 0.5).min(54.0) };
+    let gb = std::env::var("KGPU_ARENA_GB").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(auto);
     (gb, free)
 }
 
@@ -286,7 +291,7 @@ pub fn serve(path: &str, port: u16) {
     serve::set_name(&name);
     let ncap = std::env::var("KGPU_CTX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(CONTEXT).clamp(2048, 131072).next_multiple_of(64);
     let gpu = Gpu::new();
-    let (gb, free) = arena_gb(&gpu, ncap);
+    let (gb, free) = arena_gb(&gpu, ncap, flashnext_gpu::arena::whole_bytes(m) as f64 / 1e9);
     if gb < 8.0 {
         eprintln!("kinmetal: this file is not run: the graphics processor has {free:.1} GB free, and an arena of experts this small ({gb:.1} GB) would read most of them from the SSD every token");
         std::process::exit(3);
@@ -322,8 +327,11 @@ pub fn serve(path: &str, port: u16) {
         }
     });
     let mut waiting: VecDeque<Job> = VecDeque::new();
+    // (where the arena has room for every expert they are read in while nothing is asked, a block at a time)
+    let mut warm = std::env::var("KGPU_WARM").map_or(true, |v| v != "0");
     loop {
-        match asked.recv_timeout(std::time::Duration::from_secs(5)) {
+        let tick = if warm { std::time::Duration::from_millis(20) } else { std::time::Duration::from_secs(5) };
+        match asked.recv_timeout(tick) {
             Ok(a) => {
                 let mut said = vec![a];
                 while let Ok(a) = asked.try_recv() {
@@ -345,7 +353,11 @@ pub fn serve(path: &str, port: u16) {
                     }
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if warm && waiting.is_empty() && s.hold.is_none() {
+                    warm = s.e.warm_layer();
+                }
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
         // a client that chooses and has said nothing for a minute has gone

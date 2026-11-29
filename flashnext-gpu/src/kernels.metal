@@ -384,6 +384,12 @@ kernel void mvn(constant MN &p [[buffer(0)]], const device uint *flag [[buffer(3
         float v = simd_sum(row_part(p.kind[j], W, ulong(r) * p.rowb[j], x + p.xoff[j], p.units[j], ti));
         if (ti == 0) {
             if (p.flags & 1) v += out[p.ooff[j] + r];
+            // (flags & 4: the first matrix's results through the mix's middle as model.metal's mixmid has it,
+            // silu(v / hc) with hc in flags >> 8: one order less a mix)
+            if ((p.flags & 4) && j == 0) {
+                v = v / float(p.flags >> 8);
+                v = v / (1.0f + exp(-v));
+            }
             out[p.ooff[j] + r] = v;
         }
     }

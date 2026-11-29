@@ -142,6 +142,13 @@ pub fn plan(m: &Model, budget: u64) -> (Vec<Layer>, Vec<Class>) {
     (layers, classes)
 }
 
+/// The bytes of an arena with a slot for every expert of every block (slots as `plan` lays them out).
+pub fn whole_bytes(m: &Model) -> u64 {
+    let n_exp = m.uint("qwen4exp.expert_count").expect("the model's experts");
+    let (layers, classes) = plan(m, 0);
+    n_exp * layers.iter().map(|l| classes[l.class].slot).sum::<u64>()
+}
+
 impl Arena {
     /// An arena of about `budget` bytes for the model's experts. `dev` None: on paper only.
     pub fn new(dev: Option<&Device>, m: &Model, budget: u64, threads: usize) -> Arena {
@@ -215,6 +222,11 @@ impl Arena {
     /// for its bytes; a slot being read is never given up.
     pub fn prefetch(&mut self, l: usize, ids: &[u32]) -> usize {
         self.ensure_how(l, ids, None, false).1
+    }
+
+    /// The experts of layer `l` not in the arena (nor being read).
+    pub fn missing(&self, l: usize) -> Vec<u32> {
+        (0..512u32).filter(|e| !self.map.contains_key(&(l as u16, *e as u16))).collect()
     }
 
     /// How many slots are still being read into.

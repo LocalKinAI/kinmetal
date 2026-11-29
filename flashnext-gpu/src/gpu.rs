@@ -150,6 +150,8 @@ pub struct Gpu {
     pub half: bool,
     /// the 16-bit copy of the vectors a product is about to read (as large as the largest so far)
     hx: std::cell::RefCell<Option<Buffer>>,
+    /// a split product's parts (see gemm_raw)
+    kpart: std::cell::RefCell<Option<Buffer>>,
     /// the matrix products' program, and its kernels made for one kind of weight each (built when first wanted) —
     /// only with FN_KIND=1: measured on the M5 Max, 7,495 tokens are read at 874 tok/s with them and 870 without,
     /// and the first prompt waits a second for their building)
@@ -185,7 +187,7 @@ impl Gpu {
         let lib = dev.new_library_with_source(&src, &CompileOptions::new()).unwrap_or_else(|e| panic!("the graphics processor's program: {e}"));
         let mut k = HashMap::new();
         let mut most = u64::MAX;
-        for name in ["mv", "mvt", "gateup", "down", "mvn", "gateup2", "down2", "gnorm", "mixmid", "mixout", "combine", "copyf", "conv", "delta", "aprep", "ascore", "asoft", "amix", "plegate", "pleconv", "route", "gnormw", "mvnb", "shact", "egather", "eadd", "convb", "histb", "gnormb", "deltab", "aprepb", "ascoreb", "asoftb", "amixb", "ascorel", "asoftl", "amixl", "asl", "amixt", "asoftz", "agate", "ipool", "ichoose", "dattn", "dcomb"] {
+        for name in ["mv", "mvt", "gateup", "down", "mvn", "gateup2", "down2", "gnorm", "mixmid", "mixout", "combine", "copyf", "conv", "delta", "aprep", "ascore", "asoft", "amix", "plegate", "pleconv", "mvmix", "combnorm", "plegateb", "pleconvb", "plering", "route", "gnormw", "mvnb", "shact", "egather", "eadd", "convb", "histb", "gnormb", "deltab", "aprepb", "ascoreb", "asoftb", "amixb", "ascorel", "asoftl", "amixl", "asl", "amixt", "asoftz", "agate", "ipool", "ichoose", "dattn", "dattn32", "dattn16", "dcomb"] {
             if name == "route" || name == "gnormw" || name == "ichoose" || name == "dattn" {
                 let p = dev.new_compute_pipeline_state_with_function(&lib.get_function(name, None).unwrap()).unwrap();
                 assert!(p.max_total_threads_per_threadgroup() >= 1024, "{name}: a threadgroup of 1024 threads is not allowed");
@@ -215,14 +217,14 @@ impl Gpu {
             let src4 = format!("#include <metal_stdlib>\n#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace metal;\n{}{}{}", tables(), SRC, SRC_GEMM);
             match dev.new_library_with_source(&src4, &metal4()) {
                 Ok(lib4) => {
-                    for name in ["gemm_d32", "gemm_d64", "gemm_e16", "gemm_e32", "gemm_d32h", "gemm_d64h", "gemm_d128h", "gemm_e16h", "gemm_e32h", "gemm_e64h", "att_mm32", "att_mm16", "tohalf"] {
+                    for name in ["gemm_d32", "gemm_d64", "gemm_e8", "gemm_e16", "gemm_e32", "gemm_d32h", "gemm_d64h", "gemm_d128h", "gemm_e8h", "gemm_e16h", "gemm_e32h", "gemm_e64h", "att_mm32", "att_mm16", "tohalf", "ksum"] {
                         // (the kernels for all kinds: the constant that would name one kind says "none")
                         let any = || {
                             let c = FunctionConstantValues::new();
                             c.set_constant_value_at_index(&0xFFFFu32 as *const u32 as *const _, MTLDataType::UInt, 0);
                             Some(c)
                         };
-                        if name == "tohalf" {
+                        if name == "tohalf" || name == "ksum" {
                             k.insert(name, dev.new_compute_pipeline_state_with_function(&lib4.get_function(name, any()).unwrap()).unwrap());
                             continue;
                         }
@@ -242,7 +244,7 @@ impl Gpu {
         }
         let made_for_half = ["M5", "M6", "A19", "A20"].iter().any(|n| dev.name().contains(n));
         let half = gemm_on && std::env::var("FN_HALF").map_or(made_for_half, |v| v == "1");
-        Gpu { queue: dev.new_command_queue(), dev, k, sgs, page, flag, orders: std::cell::Cell::new(0), gemm_on, half, hx: std::cell::RefCell::new(None), lib4: lib4_kept, k4: std::cell::RefCell::new(HashMap::new()), by_kind: std::env::var("FN_KIND").map_or(false, |v| v == "1") }
+        Gpu { queue: dev.new_command_queue(), dev, k, sgs, page, flag, orders: std::cell::Cell::new(0), gemm_on, half, hx: std::cell::RefCell::new(None), kpart: std::cell::RefCell::new(None), lib4: lib4_kept, k4: std::cell::RefCell::new(HashMap::new()), by_kind: std::env::var("FN_KIND").map_or(false, |v| v == "1") }
     }
 
     pub fn name(&self) -> String {
@@ -329,6 +331,20 @@ impl Gpu {
         }
     }
 
+    /// A mix's up product and its end (kernels.metal's mvmix): `xn` the normed streams, `lo` the middle, → `x`.
+    pub fn mvmix(&self, enc: &ComputeCommandEncoderRef, up: &Wt, lo: &Buffer, xn: &Buffer, x: &Buffer, n: usize, hc: usize) {
+        let p = P { kind: up.kind, rowb: row_bytes(up.kind, up.cols) as u32, units: row_units(up.kind, up.cols) as u32, sgs: self.sgs as u32, n_used: hc as u32, ff: n as u32, ..P::default() };
+        self.orders.set(self.orders.get() + 1);
+        enc.set_compute_pipeline_state(&self.k["mvmix"]);
+        enc.set_bytes(0, std::mem::size_of::<P>() as u64, &p as *const P as *const _);
+        enc.set_buffer(30, Some(&self.flag), 0);
+        enc.set_buffer(1, Some(&up.buf), up.off);
+        enc.set_buffer(2, Some(lo), 0);
+        enc.set_buffer(3, Some(xn), 0);
+        enc.set_buffer(4, Some(x), 0);
+        self.rows(enc, "mvmix", n, 1);
+    }
+
     /// The picked experts' gate and up times h (see the kernel). `ge`, `ue`: a buffer and the place in it the
     /// offsets in `off` (pairs of 64-bit numbers) are counted from.
     #[allow(clippy::too_many_arguments)]
@@ -365,8 +381,13 @@ impl Gpu {
     /// Up to eight matrices as one order (kernels.metal's mvn): each with where its result goes in `out` and where
     /// its vector begins in `x`, both in floats (the vector's place a multiple of four).
     pub fn mvn(&self, enc: &ComputeCommandEncoderRef, ws: &[(&Wt, usize, usize)], x: &Buffer, out: &Buffer, add: bool, rps: u64) {
+        self.mvn_flags(enc, ws, x, out, add as u32, rps)
+    }
+
+    /// `mvn` with the kernel's flags said (4 | hc << 8: the first matrix's results through a mix's middle).
+    pub fn mvn_flags(&self, enc: &ComputeCommandEncoderRef, ws: &[(&Wt, usize, usize)], x: &Buffer, out: &Buffer, flags: u32, rps: u64) {
         assert!(!ws.is_empty() && ws.len() <= 8 && ws.iter().all(|w| w.2 % 4 == 0));
-        let mut p = MN { n: ws.len() as u32, sgs: self.sgs as u32, rps: rps as u32, flags: add as u32, ..MN::default() };
+        let mut p = MN { n: ws.len() as u32, sgs: self.sgs as u32, rps: rps as u32, flags, ..MN::default() };
         self.orders.set(self.orders.get() + 1);
         enc.set_compute_pipeline_state(&self.k["mvn"]);
         enc.set_buffer(30, Some(&self.flag), 0);
@@ -392,7 +413,12 @@ impl Gpu {
         // Metal 4's matrix products for the matrices they are written for (a few tokens are not worth a group's
         // setting up: those stay with the units)
         if self.gemm_on && nt >= 8 {
-            let fit = |w: &Wt| matches!(w.kind, 12 | 13 | 14 | 23 | 20 | 8 | 30) && w.cols % 32 == 0;
+            // (a matrix of fewer than 64 rows stays with the units too: a group of the products takes 64 rows, so
+            // there would be few groups and most of their rows nothing — the mixes' four inject rows, a state
+            // layer's 48 of alpha and of beta, the shared expert's one gate row; 866 tokens on the M3 Ultra: 418 →
+            // 462 tok/s; FN_SKINNY=0: those too by the products)
+            let skinny = std::env::var("FN_SKINNY").map_or(true, |v| v != "0");
+            let fit = |w: &Wt| matches!(w.kind, 12 | 13 | 14 | 23 | 20 | 8 | 30) && w.cols % 32 == 0 && !(skinny && w.rows < 64);
             let rest: Vec<(&Wt, usize, usize)> = ws.iter().filter(|w| !fit(w.0)).cloned().collect();
             for (w, ooff, ostride) in ws.iter().filter(|w| fit(w.0)) {
                 self.gemm(enc, w, x, out, *ooff, *ostride, nt);
@@ -430,7 +456,25 @@ impl Gpu {
         // (16-bit: the vectors' 16-bit copy first, at the same places in a buffer of halves)
         let xh = if self.half { Some(self.halves(enc, x.0, x.1, (nt - 1) * x.2 + cols)) } else { None };
         let xbuf = xh.as_ref().unwrap_or(x.0);
-        let p = GD { kind, rows: rows as u32, rowb: row_bytes(kind, cols) as u32, cols: cols as u32, nt: nt as u32, xoff: x.1 as u32, xs: x.2 as u32, ooff: ooff as u32, os: ostride as u32, pad: [0; 3] };
+        // A long row and few groups (a mix's narrow product: 320 rows of 10,240 numbers, 140 groups for 866 tokens,
+        // each going along the whole row): the row in parts, a group for each part, the parts' sums added after.
+        // FN_KSPLIT: the groups wanted (0: no split); 866 tokens on the M3 Ultra: 581 → 597 tok/s, 7,495: 705 → 711.
+        let groups = tall * (nt as u64).div_ceil(nrb);
+        let want = std::env::var("FN_KSPLIT").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1600);
+        let splits = if want > groups { want.div_ceil(groups).min(cols as u64 / 512).max(1) } else { 1 };
+        let kper = (cols as u64).div_ceil(splits).next_multiple_of(32);
+        let splits = (cols as u64).div_ceil(kper);
+        let part = if splits > 1 {
+            let want = splits * nt as u64 * rows as u64 * 4;
+            let mut kp = self.kpart.borrow_mut();
+            if kp.as_ref().map_or(true, |b| b.length() < want) {
+                *kp = Some(self.dev.new_buffer(want.next_multiple_of(1 << 20), MTLResourceOptions::StorageModeShared));
+            }
+            Some(kp.as_ref().unwrap().clone())
+        } else {
+            None
+        };
+        let p = GD { kind, rows: rows as u32, rowb: row_bytes(kind, cols) as u32, cols: cols as u32, nt: nt as u32, xoff: x.1 as u32, xs: x.2 as u32, ooff: ooff as u32, os: ostride as u32, pad: [if splits > 1 { kper as u32 } else { 0 }, 0, 0] };
         self.orders.set(self.orders.get() + 1);
         self.fits(kernel, 128);
         self.set4(enc, kernel, kind);
@@ -438,8 +482,19 @@ impl Gpu {
         enc.set_buffer(30, Some(&self.flag), 0);
         enc.set_buffer(1, Some(w.0), w.1);
         enc.set_buffer(2, Some(xbuf), 0);
-        enc.set_buffer(3, Some(out), 0);
-        enc.dispatch_thread_groups(MTLSize { width: (nt as u64).div_ceil(nrb), height: tall, depth: 1 }, MTLSize { width: 128, height: 1, depth: 1 });
+        enc.set_buffer(3, Some(part.as_ref().unwrap_or(out)), 0);
+        enc.dispatch_thread_groups(MTLSize { width: (nt as u64).div_ceil(nrb), height: tall, depth: splits }, MTLSize { width: 128, height: 1, depth: 1 });
+        if let Some(part) = part {
+            let k = [rows as u32, nt as u32, splits as u32, ooff as u32, ostride as u32, 0, 0, 0];
+            self.orders.set(self.orders.get() + 1);
+            enc.set_compute_pipeline_state(&self.k["ksum"]);
+            enc.set_bytes(0, 32, k.as_ptr() as *const _);
+            enc.set_buffer(30, Some(&self.flag), 0);
+            enc.set_buffer(1, Some(&part), 0);
+            enc.set_buffer(2, Some(out), 0);
+            let per = self.k["ksum"].max_total_threads_per_threadgroup().min(256);
+            enc.dispatch_thread_groups(size(((rows * nt) as u64).div_ceil(per)), size(per));
+        }
     }
 
     /// The matrix-product kernel `name` set for the next order: the one made for weights of `kind` (built now if
@@ -506,14 +561,19 @@ impl Gpu {
     /// gemm_e): `tiles` says where each tile's expert lies in `arena` and which entries are its; the entries'
     /// vectors lie `xs` floats apart in `x`, their results `os` apart in `out` from `ooff` on. `wide`: tiles of 32.
     #[allow(clippy::too_many_arguments)]
-    pub fn gemm_e(&self, enc: &ComputeCommandEncoderRef, arena: &Buffer, tiles: &Buffer, n_tiles: usize, part: u32, kind: u32, rows: usize, cols: usize, x: (&Buffer, usize), n_ent: usize, out: (&Buffer, usize, usize), per: usize) {
+    pub fn gemm_e(&self, enc: &ComputeCommandEncoderRef, arena: &Buffer, tiles: (&Buffer, u64), n_tiles: usize, part: u32, kind: u32, rows: usize, cols: usize, x: (&Buffer, usize), n_ent: usize, out: (&Buffer, usize, usize), per: usize) {
         assert!(cols % 32 == 0 && matches!(kind, 12 | 13 | 14 | 23 | 20 | 8 | 30 | 18 | 21 | 22 | 42), "a matrix the matrix products are not written for");
+        if n_tiles == 0 {
+            return;
+        }
         let kernel = match (self.half, per) {
             (true, 64) => "gemm_e64h",
             (true, 32) => "gemm_e32h",
+            (true, 8) => "gemm_e8h",
             (true, _) => "gemm_e16h",
             (false, 32) => "gemm_e32",
             (false, 16) => "gemm_e16",
+            (false, 8) => "gemm_e8",
             _ => panic!("tiles of {per} are not made for these products"),
         };
         let p = [kind, rows as u32, row_bytes(kind, cols) as u32, cols as u32, x.1 as u32, out.2 as u32, out.1 as u32, part];
@@ -528,7 +588,7 @@ impl Gpu {
         enc.set_bytes(0, 32, p.as_ptr() as *const _);
         enc.set_buffer(30, Some(&self.flag), 0);
         enc.set_buffer(1, Some(arena), 0);
-        enc.set_buffer(2, Some(tiles), 0);
+        enc.set_buffer(2, Some(tiles.0), tiles.1);
         enc.set_buffer(3, Some(xh.as_ref().unwrap_or(x.0)), 0);
         enc.set_buffer(4, Some(out.0), 0);
         enc.dispatch_thread_groups(MTLSize { width: n_tiles as u64, height: (rows as u64).div_ceil(64), depth: 1 }, MTLSize { width: 128, height: 1, depth: 1 });
@@ -626,13 +686,13 @@ impl Gpu {
             enc.dispatch_thread_groups(size(n as u64), size(512));
             return;
         }
-        if kernel == "dattn" {
+        if kernel == "dattn" || kernel == "dattn32" || kernel == "dattn16" {
             // (a piece of cells and a key head a threadgroup of 256: n pieces, two key heads)
             self.fits(kernel, 256);
             enc.dispatch_thread_groups(MTLSize { width: n as u64, height: 2, depth: 1 }, size(256));
             return;
         }
-        if kernel == "gnormw" || kernel == "ichoose" {
+        if kernel == "gnormw" || kernel == "ichoose" || kernel == "combnorm" {
             enc.dispatch_thread_groups(size(n as u64), size(1024));
             return;
         }

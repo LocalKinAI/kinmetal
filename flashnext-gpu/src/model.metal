@@ -98,6 +98,52 @@ kernel void combine(constant S &p [[buffer(0)]], const device uint *flag [[buffe
     R[i] += o[p.u[3] + row * n + rem % n] * (2.0f * sigmoid(inj[p.u[2] + row * hc + rem / n] / float(hc)));
 }
 
+// A mix's up product with its end (`mixout`) in one order: a group of 32 threads to a number c of
+// the one stream, working out the hc rows s n + c (each as `mv` works a row out) and then the stream's number as
+// mixout has it, sum over s of xn[s n + c] sigmoid(row), over hc. u: n_used hc, ff n. The same to the bit as mv +
+// mixout; one order less a mix, and the gates never written.
+kernel void mvmix(constant P &p [[buffer(0)]], const device uint *flag [[buffer(30)]], const device uchar *W [[buffer(1)]], const device float4 *x [[buffer(2)]],
+                  const device float *xn [[buffer(3)]], device float *out [[buffer(4)]],
+                  uint3 tg [[threadgroup_position_in_grid]], ushort ti [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    if (flag[0] != 0u) return;   // an order after a layer whose experts are not all in the arena does nothing
+    uint c = tg.x * p.sgs + sg, n = p.ff, hc = p.n_used;
+    if (c >= n) return;
+    float a = 0.0f;
+    for (uint s = 0; s < hc; s++) {
+        float g = simd_sum(row_part(p.kind, W, ulong(s * n + c) * p.rowb, x, p.units, ti));
+        a += xn[s * n + c] * sigmoid(g);
+    }
+    if (ti == 0) out[c] = a / float(hc);
+}
+
+// `combine` and then the next mix's norm (`gnormw` with a weight per stream) in one order, a threadgroup of 1024
+// to a stream: the stream's numbers take the block's output as combine has it, are written, and are normed in
+// gnormw's order. The same to the bit as the two. u0 n, u1 hc, u2 where the inject numbers begin; f0 eps.
+kernel void combnorm(constant S &p [[buffer(0)]], const device uint *flag [[buffer(30)]], device float *R [[buffer(1)]], const device float *o [[buffer(2)]],
+                     const device float *inj [[buffer(3)]], const device float *w [[buffer(4)]], device float *out [[buffer(5)]],
+                     uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                     ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    if (flag[0] != 0u) return;
+    threadgroup float part[32];
+    uint n = p.u[0], hc = p.u[1], g = tg.x;
+    float take = 2.0f * sigmoid(inj[p.u[2] + g] / float(hc));
+    float v[3];
+    float ss = 0.0f;
+    for (uint k = 0, i = tid; i < n; i += 1024, k++) {
+        float r = R[g * n + i] + o[i] * take;
+        R[g * n + i] = r;
+        v[k] = r;
+        ss += r * r;
+    }
+    ss = simd_sum(ss);
+    if (lane == 0) part[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (uint k = 0; k < 32; k++) tot += part[k];
+    float s = 1.0f / sqrt(tot / float(n) + p.f[0]);
+    for (uint k = 0, i = tid; i < n; i += 1024, k++) out[g * n + i] = v[k] * s * w[g * n + i];
+}
+
 // out[u1 + i] = x[u0 + i], i < u2
 kernel void copyf(constant S &p [[buffer(0)]], const device uint *flag [[buffer(30)]], const device float *x [[buffer(1)]], device float *out [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     if (flag[0] != 0u) return;   // an order after a layer whose experts are not all in the arena does nothing
@@ -276,6 +322,53 @@ kernel void pleconv(constant S &p [[buffer(0)]], const device uint *flag [[buffe
         if (pos >= back) acc += ring[((pos - back) % p.u[4]) * n + i] * kern[i * taps + kk];
     }
     R[i] += gated[i] + acc / (1.0f + exp(-acc));
+}
+
+// `plegate` for a stretch's tokens at once: a group of 32 threads to a stream of a token (tg.x = token * u1 +
+// stream); the token's value u2 + token * u3 into `value`, its gates at token * 8 + stream.
+kernel void plegateb(constant S &p [[buffer(0)]], const device uint *flag [[buffer(30)]], const device float *key [[buffer(1)]], const device float *query [[buffer(2)]],
+                     const device float *value [[buffer(3)]], device float *gated [[buffer(4)]], device float *gates [[buffer(5)]],
+                     uint3 tg [[threadgroup_position_in_grid]], ushort ti [[thread_index_in_simdgroup]]) {
+    if (flag[0] != 0u) return;   // an order after a layer whose experts are not all in the arena does nothing
+    uint n = p.u[0], s = tg.x, t = s / p.u[1];
+    float dot = 0.0f;
+    for (uint i = ti; i < n; i += 32) dot += key[s * n + i] * query[s * n + i];
+    dot = simd_sum(dot) / sqrt(float(n));
+    float g = sigmoid(dot == 0.0f ? 0.0f : sign(dot) * sqrt(max(fabs(dot), 1e-6f)));
+    const device float *v = value + p.u[2] + t * p.u[3];
+    for (uint i = ti; i < n; i += 32) gated[s * n + i] = v[i] * g;
+    if (ti == 0) gates[t * 8 + s % p.u[1]] = g;
+}
+
+// `pleconv` for a stretch's tokens at once (u5 of them, the first at position u1): a token's normed gated values
+// and those of the stretch's tokens before it are in `now` (u0 numbers a token), of the tokens before the stretch
+// in the ring; the sums in `pleconv`'s order.
+kernel void pleconvb(constant S &p [[buffer(0)]], const device uint *flag [[buffer(30)]], device float *R [[buffer(1)]], const device float *gated [[buffer(2)]],
+                     const device float *ring [[buffer(3)]], const device float *kern [[buffer(4)]], const device float *now [[buffer(5)]], uint i [[thread_position_in_grid]]) {
+    if (flag[0] != 0u) return;   // an order after a layer whose experts are not all in the arena does nothing
+    uint n = p.u[0], pos0 = p.u[1], taps = p.u[2];
+    if (i >= n * p.u[5]) return;
+    uint t = i / n, c = i % n, pos = pos0 + t;
+    float acc = 0.0f;
+    for (uint kk = 0; kk < taps; kk++) {
+        uint back = (taps - 1 - kk) * p.u[3];
+        if (pos >= back) {
+            uint q = pos - back;
+            acc += (q >= pos0 ? now[(q - pos0) * n + c] : ring[(q % p.u[4]) * n + c]) * kern[c * taps + kk];
+        }
+    }
+    R[i] += gated[i] + acc / (1.0f + exp(-acc));
+}
+
+// After `pleconvb`: the stretch's last tokens' normed gated values into the ring (u0 numbers a token, u1 the
+// stretch's first position, u2 its tokens, u4 the ring's tokens), as the tokens one at a time would leave it.
+kernel void plering(constant S &p [[buffer(0)]], const device uint *flag [[buffer(30)]], const device float *now [[buffer(1)]], device float *ring [[buffer(2)]],
+                    uint i [[thread_position_in_grid]]) {
+    if (flag[0] != 0u) return;
+    uint n = p.u[0], nt = p.u[2], keep = min(nt, p.u[4]);
+    if (i >= keep * n) return;
+    uint t = nt - keep + i / n, c = i % n;
+    ring[((p.u[1] + t) % p.u[4]) * n + c] = now[t * n + c];
 }
 
 // Where an arena layer's experts lie (engine.rs writes one of these a block, from arena.rs's plan).
@@ -1024,19 +1117,16 @@ kernel void ichoose(constant S &p [[buffer(0)]], const device uint *flag [[buffe
 // not `ascore` / `amix`'s: the last bits of a result differ.
 // u0 the head's length (256), u1 query heads, u2 key heads, u3 cells a piece (64), u4 = 1: the cells are 0, 1,
 // ... u5 - 1 (else the list's, cnt[0] of them); f0 1 / root of the head's length.
-kernel void dattn(constant S &p [[buffer(0)]], const device uint *flag [[buffer(30)]], const device float *q [[buffer(1)]], const device float *K [[buffer(2)]],
-                  const device float *V [[buffer(3)]], const device uint *list [[buffer(4)]], const device uint *cnt [[buffer(5)]],
-                  device float *po [[buffer(6)]], device float *pml [[buffer(7)]],
-                  uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
-                  ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
-    if (flag[0] != 0u) return;
-    constexpr uint PC = 64, HG = 12;
+// (PC: cells a piece, 64, 32 or 16 — fewer cells a piece give more threadgroups to a short conversation: 876
+// cells are 28 threadgroups in pieces of 64)
+template <uint PC>
+static inline void dattn_k(constant S &p, const device float *q, const device float *K, const device float *V, const device uint *list, const device uint *cnt,
+                           device float *po, device float *pml, uint3 tg, ushort tid, ushort sg, ushort lane,
+                           threadgroup float (*P)[PC], threadgroup uint *cell, threadgroup float *ms, threadgroup float *ls) {
+    constexpr uint HG = 12;
     uint hd = p.u[0], nh = p.u[1], nkv = p.u[2], g = tg.y, piece = tg.x, hpg = nh / nkv;
     uint count = p.u[4] == 1u ? p.u[5] : cnt[0];
     uint c0 = piece * PC;
-    threadgroup float P[HG][PC];
-    threadgroup uint cell[PC];
-    threadgroup float ms[HG], ls[HG];
     if (tid < PC) cell[tid] = c0 + tid < count ? (p.u[4] == 1u ? c0 + tid : list[c0 + tid]) : 0u;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // scores: a group of 32 threads to a cell in turn, a thread eight numbers of the key
@@ -1063,15 +1153,27 @@ kernel void dattn(constant S &p [[buffer(0)]], const device uint *flag [[buffer(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // the shares within the piece, a group of 32 threads to a head
     for (uint h = sg; h < hpg; h += 8) {
-        float a = P[h][lane], b = P[h][lane + 32];
-        float m = simd_max(max(a, b));
-        float ea = m == -INFINITY ? 0.0f : exp(a - m), eb = m == -INFINITY ? 0.0f : exp(b - m);
-        P[h][lane] = ea;
-        P[h][lane + 32] = eb;
-        float l = simd_sum(ea + eb);
-        if (lane == 0) {
-            ms[h] = m;
-            ls[h] = l;
+        if (PC == 64) {
+            float a = P[h][lane], b = P[h][lane + 32];
+            float m = simd_max(max(a, b));
+            float ea = m == -INFINITY ? 0.0f : exp(a - m), eb = m == -INFINITY ? 0.0f : exp(b - m);
+            P[h][lane] = ea;
+            P[h][lane + 32] = eb;
+            float l = simd_sum(ea + eb);
+            if (lane == 0) {
+                ms[h] = m;
+                ls[h] = l;
+            }
+        } else {
+            float a = lane < PC ? P[h][lane % PC] : -INFINITY;
+            float m = simd_max(a);
+            float ea = (m == -INFINITY || lane >= PC) ? 0.0f : exp(a - m);
+            if (lane < PC) P[h][lane] = ea;
+            float l = simd_sum(ea);
+            if (lane == 0) {
+                ms[h] = m;
+                ls[h] = l;
+            }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1089,6 +1191,21 @@ kernel void dattn(constant S &p [[buffer(0)]], const device uint *flag [[buffer(
         pml[(piece * nh + g * hpg + tid) * 2 + 1] = ls[tid];
     }
 }
+#define DATTN(NAME, PC) \
+kernel void NAME(constant S &p [[buffer(0)]], const device uint *flag [[buffer(30)]], const device float *q [[buffer(1)]], const device float *K [[buffer(2)]], \
+                 const device float *V [[buffer(3)]], const device uint *list [[buffer(4)]], const device uint *cnt [[buffer(5)]], \
+                 device float *po [[buffer(6)]], device float *pml [[buffer(7)]], \
+                 uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]], \
+                 ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) { \
+    threadgroup float P[12][PC]; \
+    threadgroup uint cell[PC]; \
+    threadgroup float ms[12], ls[12]; \
+    if (flag[0] != 0u) return; \
+    dattn_k<PC>(p, q, K, V, list, cnt, po, pml, tg, tid, sg, lane, P, cell, ms, ls); \
+}
+DATTN(dattn, 64)
+DATTN(dattn32, 32)
+DATTN(dattn16, 16)
 // The pieces put together, a thread to a number of a head: what the head takes of all the cells, and that let
 // through by its gate. u0 the head's length, u6 pieces, u9 query numbers (heads x length).
 kernel void dcomb(constant S &p [[buffer(0)]], const device uint *flag [[buffer(30)]], const device float *po [[buffer(1)]], const device float *pml [[buffer(2)]],

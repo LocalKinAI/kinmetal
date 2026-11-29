@@ -6,8 +6,9 @@ family of model at a time. Two families today, each an engine of its own in the 
 (Qwen3.8-Flash-Next, 84 GB, its experts read from the SSD). Because it is written for one family, it
 is faster there than an engine for every model: ornith's replies are written about half again as fast
 as through llama.cpp on the same machine; Flash-Next's a quarter to a third faster on a 48 GB MacBook
-Pro, where llama.cpp has to keep its experts in host memory (on a 96 GB Mac Studio, where llama.cpp
-holds it all on the GPU, llama.cpp is the faster: kinfer keeps it there).
+Pro, where llama.cpp has to keep its experts in host memory, and on a 96 GB Mac Studio, where llama.cpp
+holds it all on the GPU, about a tenth faster in short conversations and as fast in long ones (kinfer
+still gives it to llama.cpp there).
 
 It is the engine behind [kinfer](https://github.com/LocalKinAI/kinfer) for the models it knows:
 kinfer starts `kinmetal` for a model, hands it conversations already written out as the model reads
@@ -21,11 +22,14 @@ releases, no license yet.
 - `flashnext/`: the file read, all 13 kinds of weight decoded bit for bit as llama.cpp decodes them,
   and a CPU reference of the whole model checked stage by stage against llama.cpp (`fnref`).
 - `flashnext-gpu/`: the engine. Dense weights on the GPU; the 50 GB of routed experts in an arena of
-  slots (24 GB on the 48 GB laptop, half the machine's memory at most) read with `pread` past the
-  cache as tokens ask for them. A token is written in a few command buffers, the router on the GPU
-  with a slot map; a prompt is read a block at a time with Metal 4 matrix products (16-bit on an
-  M5's own units), its experts read ahead while the GPU works. `fngpu check | chain | write |
-  readcheck` are its tests.
+  slots read with `pread` past the cache as tokens ask for them: 24 GB on the 48 GB laptop (half the
+  machine's memory), and where every expert fits in 60% of the memory room for all of them (52 GB on
+  the 96 GB Mac Studio), read in while the server has nothing to do. A token is written in one command
+  buffer where every expert has room (a few where they do not), the router on the GPU with a slot map,
+  a mix's small steps inside its products; a prompt is read a block at a time with Metal 4 matrix
+  products (16-bit on an M5's own units), its experts by tiles of 32, 16 and 8 of a stretch of up to
+  8,192 tokens, read ahead while the GPU works. `fngpu check | chain | write | readcheck` are its
+  tests.
 - Served as ornith is (the same addresses and held replies), one conversation at a time, two places
   kept to go back to (after the system's turn, where the model's last turn begins). No pictures.
 
@@ -64,6 +68,17 @@ Tokens a second, ornith-1.5:35b, temperature 0, one conversation unless said.
 
 On an M5 Max, through kinfer against its llama.cpp path: a story 132 → 170, JSON 185 → 211, a function
 call 178 → 209, a 1,600-token question read at 3,240 → 4,110.
+
+Qwen3.8-Flash-Next IQ3_S on the M3 Ultra, every expert in the arena, tokens a second (kinMetal's own
+server; llama.cpp through kinfer, the same prompts, the same hour):
+
+| | llama.cpp path in kinfer | kinMetal |
+|---|---|---|
+| written after a 385 / 672 / 866-token prompt | 45.5–46.0 | 49.3–51.6 |
+| written after a 7,495-token prompt | 43.8–44.3 | 44.5 |
+| a 385 / 672-token prompt read | 624 / 730 | 526–556 / 645–671 |
+| a 866-token prompt read | 657 | 687–689 |
+| a 3,568 / 7,495-token prompt read | 754 / 749 | 779 / 775 |
 
 It costs more memory than the llama.cpp path (about 31 GB with the model loaded against 24) and a second
 more to load again after idling on the M3 Ultra (3.6 s against 2–3).

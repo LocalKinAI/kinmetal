@@ -85,6 +85,10 @@ pub struct Engine<'a> {
     /// Python prompt wrote 35.8 tok/s with 6, 33.4 with 8; the Chinese one 34.9 with 4, 35.3 with 8, 31.7 with 16,
     /// 23.6 with all 48 in one)
     pub chunk: usize,
+    /// the last token written found an expert missing: the next one goes six blocks to a buffer again
+    missed_last: bool,
+    /// a token's small orders put into their neighbours where the result is the same to the bit (FN_FUSE)
+    pub(crate) fuse: bool,
     /// the kernel that norms a stream: gnormw, or gnorm as the first assembly had it (FN_GNORM=old)
     pub(crate) wide_norm: &'static str,
     /// the graphics processor kept at work while experts are read (FN_IDLE=0: left to rest)
@@ -225,16 +229,39 @@ impl<'a> Engine<'a> {
             ipk: (0..na).map(|_| fl((ncap + 1) * sh.idx_dim)).collect(), pcs: fl((ncap + 1) * 64), pcs_n: 0, gpu_pooled: vec![0; na], isc: fl(ncap + 1),
             dlist: g.bytes(((top_k / 4 + 1) * 4).next_multiple_of(64) * 4), dcnt: g.bytes(16), dscl: fl(sh.heads * ((top_k / 4 + 1) * 4).next_multiple_of(64)),
             dmaxc: ((top_k / 4 + 1) * 4).next_multiple_of(64),
-            dpo: fl((ncap / 64 + 2) * sh.heads * sh.head), dpml: fl((ncap / 64 + 2) * sh.heads * 2),
+            dpo: fl((ncap / 16 + 2) * sh.heads * sh.head), dpml: fl((ncap / 16 + 2) * sh.heads * 2),
             datt: std::env::var("FN_DATT").map_or(true, |v| v != "0"), datt_all: std::env::var("FN_DATT_ALL").map_or(true, |v| v != "0"),
             toks: Vec::new(), pooled: vec![Vec::new(); na], top_blocks: top_k / 4, masked_tokens: 0, picks: vec![Vec::new(); n_layer],
             gpu_s: 0.0, buffers: 0, read_experts: 0,
             sel, smap, lay, by_host: std::env::var("FN_HANDOVER").is_ok(),
-            chunk: std::env::var("FN_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(6),
+            // (blocks a command buffer when a token is written: after a missing expert the rest of a buffer does
+            // nothing, and that nothing is not free, so six; where the arena has room for every expert a miss is
+            // rare and the whole token is one buffer, the graphics processor never resting between: on the M3
+            // Ultra 42.1 → 45.9 tok/s)
+            chunk: std::env::var("FN_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(if arena.classes.iter().all(|c| c.n >= 512 * c.layers) { n_layer } else { 6 }),
             wide_norm: if std::env::var("FN_GNORM").map_or(false, |v| v == "old") { "gnorm" } else { "gnormw" },
             keep_busy: std::env::var("FN_IDLE").map_or(true, |v| v != "0"), idle_out: fl(64), bt: None, chunk_passes: 0, by_groups: std::env::var("FN_EGROUP").map_or(true, |v| v != "0"), scan: std::env::var("FN_SCAN").map_or(true, |v| v != "0"), tile_wide: std::env::var("FN_TILE").ok().and_then(|v| v.parse().ok()), prof: Vec::new(),
+            missed_last: false, fuse: std::env::var("FN_FUSE").map_or(true, |v| v != "0"),
             m, g, c, sh, w, f, arena, abuf, n_layer, n_vocab, ncap, state_of, attn_of,
         }
+    }
+
+    /// Where the arena has room for every expert: the experts of the first block not yet all in it read in, and
+    /// waited for (about 1 GB, a fifth of a second on the box's SSD). True while there was something to read.
+    /// For a server's idle moments: the experts a conversation will want are then there before it wants them.
+    pub fn warm_layer(&mut self) -> bool {
+        if !self.arena.classes.iter().all(|c| c.n >= 512 * c.layers) {
+            return false;
+        }
+        for il in 0..self.n_layer {
+            let want = self.arena.missing(il);
+            if !want.is_empty() {
+                self.read_experts += self.arena.prefetch(il, &want);
+                self.arena.settle_all();
+                return true;
+            }
+        }
+        false
     }
 
     pub(crate) fn wt(&self, name: &str) -> &Wt {
@@ -300,15 +327,41 @@ impl<'a> Engine<'a> {
     /// stream in `x`, and (but for the head's) the four inject numbers, still to be divided by four, in lo[320..].
     pub fn e_mix(&self, enc: &ComputeCommandEncoderRef, prefix: &str) {
         let (n, hc) = (self.c.n_embd, self.c.hc);
-        let g = &self.g;
-        g.small(enc, self.wide_norm, &su(&[n as u32, hc as u32, 0, 2, 0, 0, 0, 0, 0], &[self.c.eps]), &[(&self.r, 0), (self.fb(&format!("{prefix}_norm.weight")), 0), (&self.xn, 0), (&self.xn, 0)], hc, true);
-        let down = self.wt(&format!("{prefix}_down.weight"));
-        match self.w.get(&format!("{prefix}_inject.weight")) {
-            Some(inject) => g.mvn(enc, &[(down, 0, 0), (inject, 320, 0)], &self.xn, &self.lo, false, 1),
-            None => g.mvn(enc, &[(down, 0, 0)], &self.xn, &self.lo, false, 1),
+        self.g.small(enc, self.wide_norm, &su(&[n as u32, hc as u32, 0, 2, 0, 0, 0, 0, 0], &[self.c.eps]), &[(&self.r, 0), (self.fb(&format!("{prefix}_norm.weight")), 0), (&self.xn, 0), (&self.xn, 0)], hc, true);
+        self.e_mix_rest(enc, prefix);
+    }
+
+    /// The streams take the block's output (`e_combine`) and the mix `prefix` follows: as one order with the mix's
+    /// norm (`combnorm`) unless FN_FUSE=0.
+    pub fn e_combine_mix(&self, enc: &ComputeCommandEncoderRef, prefix: &str) {
+        if !self.fuse || self.wide_norm != "gnormw" {
+            self.e_combine(enc);
+            return self.e_mix(enc, prefix);
         }
-        g.small(enc, "mixmid", &su(&[320, 0], &[hc as f32]), &[(&self.lo, 0)], 320, false);
+        let (n, hc) = (self.c.n_embd, self.c.hc);
+        self.g.small(enc, "combnorm", &su(&[n as u32, hc as u32, 320], &[self.c.eps]), &[(&self.r, 0), (&self.out, 0), (&self.lo, 0), (self.fb(&format!("{prefix}_norm.weight")), 0), (&self.xn, 0)], hc, true);
+        self.e_mix_rest(enc, prefix);
+    }
+
+    /// A mix after its norm: the narrow down (and the inject rows), the middle, the up, the one stream. With
+    /// `fuse` (FN_FUSE, unsaid on) the middle is the down's order's and the end the up's: three orders, not five,
+    /// the same to the bit (the M3 Ultra: 97 mixes a token 4.6 ms, of them ~1 ms the two small orders).
+    fn e_mix_rest(&self, enc: &ComputeCommandEncoderRef, prefix: &str) {
+        let (n, hc) = (self.c.n_embd, self.c.hc);
+        let g = &self.g;
+        let down = self.wt(&format!("{prefix}_down.weight"));
+        let inject = self.w.get(&format!("{prefix}_inject.weight"));
+        let ws: Vec<(&Wt, usize, usize)> = match inject {
+            Some(inject) => vec![(down, 0, 0), (inject, 320, 0)],
+            None => vec![(down, 0, 0)],
+        };
         let up = self.wt(&format!("{prefix}_up.weight"));
+        if self.fuse {
+            g.mvn_flags(enc, &ws, &self.xn, &self.lo, 4 | ((hc as u32) << 8), 1);
+            return g.mvmix(enc, up, &self.lo, &self.xn, &self.x, n, hc);
+        }
+        g.mvn(enc, &ws, &self.xn, &self.lo, false, 1);
+        g.small(enc, "mixmid", &su(&[320, 0], &[hc as f32]), &[(&self.lo, 0)], 320, false);
         g.mv(enc, up, 0, up.rows, &self.lo, &self.gt, 0, false, None, 1);
         g.small(enc, "mixout", &su(&[n as u32, hc as u32, 0], &[]), &[(&self.xn, 0), (&self.gt, 0), (&self.x, 0)], n, false);
     }
@@ -395,9 +448,13 @@ impl<'a> Engine<'a> {
         let (hd, nh, nkv, qh) = (sh.head as u32, sh.heads as u32, sh.kv_heads as u32, sh.heads * sh.head);
         assert!(sh.kv_heads == 2 && sh.heads / sh.kv_heads <= 12 && sh.head == 256);
         let count = listed.unwrap_or(pos + 1);
-        let pieces = count.div_ceil(64);
-        let p = su(&[hd, nh, nkv, 64, listed.is_none() as u32, count as u32, pieces as u32, 0, 0, qh as u32], &[1.0 / (hd as f32).sqrt()]);
-        g.small(enc, "dattn", &p, &[(&self.q, 0), (&self.kc[ai], 0), (&self.vc[ai], 0), (&self.dlist, 0), (&self.dcnt, 0), (&self.dpo, 0), (&self.dpml, 0)], pieces, true);
+        // (pieces of 64 cells while that gives the graphics processor 160 threadgroups or more, else of 32 or 16;
+        // FN_DPIECE: one size)
+        let pc = std::env::var("FN_DPIECE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or_else(|| [64usize, 32].into_iter().find(|c| count.div_ceil(*c) * sh.kv_heads >= 160).unwrap_or(16));
+        let pieces = count.div_ceil(pc);
+        let kernel = match pc { 16 => "dattn16", 32 => "dattn32", _ => "dattn" };
+        let p = su(&[hd, nh, nkv, pc as u32, listed.is_none() as u32, count as u32, pieces as u32, 0, 0, qh as u32], &[1.0 / (hd as f32).sqrt()]);
+        g.small(enc, kernel, &p, &[(&self.q, 0), (&self.kc[ai], 0), (&self.vc[ai], 0), (&self.dlist, 0), (&self.dcnt, 0), (&self.dpo, 0), (&self.dpml, 0)], pieces, true);
         g.small(enc, "dcomb", &p, &[(&self.dpo, 0), (&self.dpml, 0), (&self.proj, 0), (&self.gated, 0), (&self.pre, 0)], qh, false);
         let o = self.wt(&format!("blk.{il}.attn_output.weight"));
         g.mv(enc, o, 0, o.rows, &self.gated, &self.out, 0, false, None, 1);
@@ -519,13 +576,21 @@ impl<'a> Engine<'a> {
     /// were in the arena. A router that finds one missing sets the flag, and every order after it does nothing.
     /// Stops before an attention block's attention when the indexer has to pick its blocks first (Some(block)).
     fn encode(&self, enc: &ComputeCommandEncoderRef, from: usize, upto: usize, phase: Phase, pos: usize, head: bool) -> Option<usize> {
+        // (the last block's experts' result not yet taken by the streams: the next block's first mix takes it
+        // with its norm, in the same buffer)
+        let mut owed = false;
         for il in from..upto {
             let ph = if il == from { phase } else { Phase::Start };
             if ph == Phase::Start {
-                if self.has_ple(il) {
-                    self.e_ple(enc, il, pos);
+                if owed {
+                    owed = false;
+                    self.e_combine_mix(enc, &format!("blk.{il}.hc_attn"));
+                } else {
+                    if self.has_ple(il) {
+                        self.e_ple(enc, il, pos);
+                    }
+                    self.e_mix(enc, &format!("blk.{il}.hc_attn"));
                 }
-                self.e_mix(enc, &format!("blk.{il}.hc_attn"));
                 if self.is_state(il) {
                     self.e_state(enc, il, pos);
                 } else {
@@ -554,13 +619,16 @@ impl<'a> Engine<'a> {
                         self.e_attn_b(enc, il, pos, ph == Phase::AfterProj);
                     }
                 }
-                self.e_combine(enc);
-                self.e_mix(enc, &format!("blk.{il}.hc_ffn"));
+                self.e_combine_mix(enc, &format!("blk.{il}.hc_ffn"));
                 self.e_router(enc, il);
             }
             self.e_route(enc, il);
             self.e_experts(enc, il);
-            self.e_combine(enc);
+            if self.fuse && il + 1 < upto && !self.has_ple(il + 1) {
+                owed = true;
+            } else {
+                self.e_combine(enc);
+            }
         }
         if head && upto == self.n_layer {
             self.e_head(enc);
@@ -583,12 +651,16 @@ impl<'a> Engine<'a> {
             self.masked_tokens += n;
         }
         let (mut from, mut phase) = (0usize, Phase::Start);
+        // (a whole token to a buffer only while no expert has been found missing: one that was is likely to be
+        // followed by more, as a conversation turns to what the arena does not hold yet)
+        let chunk = if self.chunk >= self.n_layer && self.missed_last { 6 } else { self.chunk };
+        self.missed_last = false;
         loop {
             self.clear_flag();
             let mut stop = None;
             // (so many blocks to a buffer: after a missing expert the rest of the buffer does nothing, and
             // that nothing is not free)
-            let upto = (from + self.chunk).min(self.n_layer);
+            let upto = (from + chunk).min(self.n_layer);
             self.run(|e, enc| stop = e.encode(enc, from, upto, phase, pos, head));
             let f = self.flag() as usize;
             // the blocks whose experts ran in this buffer: used, the last to be given up
@@ -599,6 +671,7 @@ impl<'a> Engine<'a> {
                 self.arena.touch(il, &ids);
             }
             if f != 0 {
+                self.missed_last = true;
                 let ids = self.sel_of(f - 1);
                 // while the experts are read the graphics processor is kept at work with a small product (into
                 // a place nothing reads): rested, it is slower over the next buffer by about as long as it rested

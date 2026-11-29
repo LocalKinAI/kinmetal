@@ -21,6 +21,8 @@ const LOG: usize = 520;
 /// A chunk's rows: every buffer holds `cap` tokens' worth, a token after another.
 pub struct Rows {
     pub cap: usize,
+    /// the tokens whose experts there is room for at once (the buffers the experts' products use)
+    pub ecap: usize,
     r: Buffer,
     xn: Buffer,
     /// the mixes' narrow middles (320 a token), then their four inject numbers a token
@@ -74,19 +76,24 @@ pub struct Rows {
 }
 
 impl<'a> Engine<'a> {
-    fn rows(&mut self, cap: usize) {
-        if self.bt.as_ref().map_or(false, |b| b.cap >= cap) {
+    /// Room for stretches of `cap` tokens through a block's first part, and for the experts of `ecap` tokens at
+    /// once (`ecap` ≥ `cap`).
+    fn rows(&mut self, cap: usize, ecap: usize) {
+        let ecap = ecap.max(cap);
+        if self.bt.as_ref().map_or(false, |b| b.cap >= cap && b.ecap >= ecap) {
             return;
         }
         let fl = |k: usize| self.g.bytes(k * 4);
         let (qh, d) = (self.sh.heads * self.sh.head, self.c.state);
+        // (the old room given back before the new is made)
+        self.bt = None;
         self.bt = Some(Rows {
-            cap, r: fl(cap * RW), xn: fl(cap * RW), lo: fl(cap * (LOW + HC)), gt: fl(cap * RW), x: fl(cap * N), proj: fl(cap * PROJ), act: fl(cap * RW), qk: fl(cap * 2 * d * self.c.k_heads),
-            att: fl(cap * d * self.c.v_heads), fin: fl(cap * d * self.c.v_heads), out: fl(cap * N), q: fl(cap * qh), gated: fl(cap * qh), pre: fl(cap * qh), log: fl(cap * LOG), eact: fl(cap * 11 * FF),
-            sw: fl(cap * 12), sel: self.g.bytes(cap * 10 * 4), offs: self.g.bytes(cap * 20 * 8), doff: self.g.bytes(cap * 10 * 8), emb: fl(cap * N), pk: fl(cap * (RW + N)), pq: fl(cap * RW), pg: fl(cap * RW),
-            pgate: fl(cap * 8), cs: fl(cap * 64), mask: fl(cap * self.ncap), shgu: fl(cap * 2 * FF),
-            xg: fl(cap * 10 * N), gu: fl(cap * 10 * 2 * FF), ea: fl(cap * 10 * FF), ye: fl(cap * 10 * N), shx: fl(cap * FF), osh: fl(cap * N),
-            ent: self.g.bytes(cap * 10 * 4), pos: self.g.bytes(cap * 10 * 4), tiles: self.g.bytes((cap * 10 + 512) * 32), scb: None, lst: None, lcnt: self.g.bytes(cap * 4), scl: None, lmax: 0,
+            cap, ecap, r: fl(cap * RW), xn: fl(cap * RW), lo: fl(cap * (LOW + HC)), gt: fl(cap * RW), x: fl(cap * N), proj: fl(cap * PROJ), act: fl(cap * RW), qk: fl(cap * 2 * d * self.c.k_heads),
+            att: fl(cap * d * self.c.v_heads), fin: fl(cap * d * self.c.v_heads), out: fl(ecap * N), q: fl(cap * qh), gated: fl(cap * qh), pre: fl(cap * qh), log: fl(cap * LOG), eact: fl(cap * 11 * FF),
+            sw: fl(ecap * 12), sel: self.g.bytes(cap * 10 * 4), offs: self.g.bytes(cap * 20 * 8), doff: self.g.bytes(cap * 10 * 8), emb: fl(cap * N), pk: fl(cap * (RW + N)), pq: fl(cap * RW), pg: fl(cap * RW),
+            pgate: fl(cap * 8), cs: fl(cap * 64), mask: fl(cap * self.ncap), shgu: fl(ecap * 2 * FF),
+            xg: fl(ecap * 10 * N), gu: fl(ecap * 10 * 2 * FF), ea: fl(ecap * 10 * FF), ye: fl(ecap * 10 * N), shx: fl(ecap * FF), osh: fl(ecap * N),
+            ent: self.g.bytes(ecap * 10 * 4), pos: self.g.bytes(ecap * 10 * 4), tiles: self.g.bytes((ecap * 10 + 512) * 32), scb: None, lst: None, lcnt: self.g.bytes(cap * 4), scl: None, lmax: 0,
         });
     }
 
@@ -251,23 +258,41 @@ impl<'a> Engine<'a> {
         let (nt, n_ent) = (to - from, (to - from) * 10);
         g.small(enc, "egather", &su(&[N as u32, n_ent as u32], &[]), &[(x, 0), (&b.ent, 0), (&b.xg, 0)], n_ent * N, false);
         // the tiles: an expert's entries, sixteen (or thirty-two) to a tile
-        let per = self.tile_wide.unwrap_or(if nt >= 1024 { 32 } else { 16 });
-        let wide = per;
-        let mut tiles: Vec<[u64; 4]> = Vec::new();
+        // Tiles of 32, and what is left of an expert's entries in a tile of 16, or of 8 for 8 or fewer: a tile's
+        // product is as wide as its kind of tile whatever it holds, and a short prompt gives an expert a few
+        // entries (385 tokens: 7 or 8). On the M3 Ultra, 385 / 672 / 866 / 7,495 tokens: 515 → 556, 588 → 645,
+        // 620 → 687, 766 → 774 tok/s. FN_TMIX=0, or a tile size said: every tile one size.
+        let mix = self.tile_wide.is_none() && std::env::var("FN_TMIX").map_or(true, |v| v != "0");
+        let per = self.tile_wide.unwrap_or(if mix || nt >= 1024 { 32 } else { 16 });
+        // (FN_TMIX8=0: no tiles of 8 for the last 8 or fewer)
+        let eight = mix && std::env::var("FN_TMIX8").map_or(true, |v| v != "0");
+        let mut by: [Vec<[u64; 4]>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         for (pl, start, cnt) in groups {
             let mut at = 0;
             while at < *cnt {
                 let n = (*cnt - at).min(per);
-                tiles.push([pl.gate, pl.up, pl.down, (start + at) as u64 | ((n as u64) << 32)]);
+                let tile = [pl.gate, pl.up, pl.down, (start + at) as u64 | ((n as u64) << 32)];
+                by[if !mix || n > 16 { 0 } else if eight && n <= 8 { 2 } else { 1 }].push(tile);
                 at += n;
             }
         }
-        // SAFETY: the buffer holds a tile for every entry and every expert, and the graphics processor is not at work
-        unsafe { std::ptr::copy_nonoverlapping(tiles.as_ptr() as *const u8, b.tiles.contents() as *mut u8, tiles.len() * 32) };
-        g.gemm_e(enc, &self.abuf, &b.tiles, tiles.len(), 0, l.parts[0].kind, FF, N, (&b.xg, N), n_ent, (&b.gu, 0, 2 * FF), wide);
-        g.gemm_e(enc, &self.abuf, &b.tiles, tiles.len(), 1, l.parts[1].kind, FF, N, (&b.xg, N), n_ent, (&b.gu, FF, 2 * FF), wide);
+        let mut at = 0u64;
+        let mut sets: Vec<((&Buffer, u64), usize, usize)> = Vec::new();
+        for (k, w) in by.iter().zip([per, 16, 8]) {
+            // SAFETY: the buffer holds a tile for every entry and every expert, and the graphics processor is not at work
+            unsafe { std::ptr::copy_nonoverlapping(k.as_ptr() as *const u8, (b.tiles.contents() as *mut u8).add(at as usize), k.len() * 32) };
+            sets.push(((&b.tiles, at), k.len(), w));
+            at += (k.len() * 32) as u64;
+        }
+        for (part, rows, cols, x, out) in [(0u32, FF, N, (&b.xg, N), (&b.gu, 0, 2 * FF)), (1, FF, N, (&b.xg, N), (&b.gu, FF, 2 * FF))] {
+            for (tl, n, w) in &sets {
+                g.gemm_e(enc, &self.abuf, *tl, *n, part, l.parts[part as usize].kind, rows, cols, x, n_ent, out, *w);
+            }
+        }
         g.small(enc, "shact", &su(&[n_ent as u32, FF as u32, 2 * FF as u32, FF as u32, 0], &[]), &[(&b.gu, 0), (&b.ea, 0)], n_ent * FF, false);
-        g.gemm_e(enc, &self.abuf, &b.tiles, tiles.len(), 2, l.parts[2].kind, N, FF, (&b.ea, FF), n_ent, (&b.ye, 0, N), wide);
+        for (tl, n, w) in &sets {
+            g.gemm_e(enc, &self.abuf, *tl, *n, 2, l.parts[2].kind, N, FF, (&b.ea, FF), n_ent, (&b.ye, 0, N), *w);
+        }
         // the expert every token goes through
         g.mvnb(enc, &[(gs, from * 2 * FF, 2 * FF), (us, from * 2 * FF + FF, 2 * FF)], (x, x_from * N, N), &b.shgu, nt);
         g.small(enc, "shact", &su(&[nt as u32, FF as u32, 2 * FF as u32, FF as u32, 0], &[]), &[(&b.shgu, (from * 2 * FF * 4) as u64), (&b.shx, (from * FF * 4) as u64)], nt * FF, false);
@@ -276,13 +301,30 @@ impl<'a> Engine<'a> {
             &[(&b.ye, 0), (&b.pos, 0), (&b.sw, (from * 12 * 4) as u64), (&b.osh, (from * N * 4) as u64), (&b.out, (from * N * 4) as u64)], nt * N, false);
     }
 
-    /// The n-gram block for the chunk, token after token (its history goes from one to the next).
+    /// The n-gram block for the chunk: what each token's own rows give, for all the tokens at once, then its
+    /// convolution over the tokens before it (the stretch's own and the ring's), then the ring as the stretch
+    /// leaves it. (Token after token it was five orders a token: 7,495 tokens, 37,000 orders.) FN_PLE_ONE=1: so again.
     fn b_ple(&self, enc: &ComputeCommandEncoderRef, il: usize, pos0: usize, nt: usize) {
         let (b, g) = (self.bt.as_ref().unwrap(), &self.g);
         let t = |s: &str| format!("blk.{il}.{s}");
+        let (nk, nq, nc, kern) = (self.fb(&t("ple_norm_key.weight")), self.fb(&t("ple_norm_query.weight")), self.fb(&t("ple_norm_conv.weight")), self.fb(&t("ple_conv1d.weight")));
+        let (taps, gap) = (self.sh.ple_kernel as u32, self.c.ple_gram as u32);
+        if std::env::var("FN_PLE_ONE").map_or(true, |v| v != "1") {
+            // the keys RW a token, the values N a token after all the stretch's keys
+            let vat = b.cap * RW;
+            g.mvnb(enc, &[(self.wt(&t("ple_key.weight")), 0, RW), (self.wt(&t("ple_value.weight")), vat, N)], (&b.emb, 0, N), &b.pk, nt);
+            let norm = |from: &Buffer, w: &Buffer, to: &Buffer| g.small(enc, "gnormw", &su(&[N as u32, HC as u32, 0, 2, 0, 0, 0, 0, 0, HC as u32], &[self.c.eps]), &[(from, 0), (w, 0), (to, 0), (from, 0)], HC * nt, true);
+            norm(&b.pk, nk, &b.pk);
+            norm(&b.r, nq, &b.pq);
+            g.small(enc, "plegateb", &su(&[N as u32, HC as u32, vat as u32, N as u32], &[]), &[(&b.pk, 0), (&b.pq, 0), (&b.pk, 0), (&b.pg, 0), (&b.pgate, 0)], HC * nt, true);
+            // (the queries are not wanted again: their room takes the normed gated values)
+            norm(&b.pg, nc, &b.pq);
+            g.small(enc, "pleconvb", &su(&[RW as u32, pos0 as u32, taps, gap, PLE_RING as u32, nt as u32], &[]), &[(&b.r, 0), (&b.pg, 0), (&self.pn, 0), (kern, 0), (&b.pq, 0)], nt * RW, false);
+            g.small(enc, "plering", &su(&[RW as u32, pos0 as u32, nt as u32, 0, PLE_RING as u32], &[]), &[(&b.pq, 0), (&self.pn, 0)], nt.min(PLE_RING) * RW, false);
+            return;
+        }
         let pkw = RW + N;
         g.mvnb(enc, &[(self.wt(&t("ple_key.weight")), 0, pkw), (self.wt(&t("ple_value.weight")), RW, pkw)], (&b.emb, 0, N), &b.pk, nt);
-        let (nk, nq, nc, kern) = (self.fb(&t("ple_norm_key.weight")), self.fb(&t("ple_norm_query.weight")), self.fb(&t("ple_norm_conv.weight")), self.fb(&t("ple_conv1d.weight")));
         let norm = |from: (&Buffer, u64), w: &Buffer, to: (&Buffer, u64), at: usize| g.small(enc, "gnormw", &su(&[N as u32, HC as u32, 0, 2, 0, at as u32, 0, 0, 0], &[self.c.eps]), &[from, (w, 0), to, from], HC, true);
         for i in 0..nt {
             let (pos, pk, rr) = (pos0 + i, (i * pkw * 4) as u64, (i * RW * 4) as u64);
@@ -290,7 +332,7 @@ impl<'a> Engine<'a> {
             norm((&b.r, rr), nq, (&b.pq, rr), 0);
             g.small(enc, "plegate", &su(&[N as u32, HC as u32], &[]), &[(&b.pk, pk), (&b.pq, rr), (&b.pk, pk + (RW * 4) as u64), (&b.pg, rr), (&b.pgate, (i * 8 * 4) as u64)], HC, true);
             norm((&b.pg, rr), nc, (&self.pn, 0), (pos % PLE_RING) * RW);
-            g.small(enc, "pleconv", &su(&[RW as u32, pos as u32, self.sh.ple_kernel as u32, self.c.ple_gram as u32, PLE_RING as u32], &[]), &[(&b.r, rr), (&b.pg, rr), (&self.pn, 0), (kern, 0)], RW, false);
+            g.small(enc, "pleconv", &su(&[RW as u32, pos as u32, taps, gap, PLE_RING as u32], &[]), &[(&b.r, rr), (&b.pg, rr), (&self.pn, 0), (kern, 0)], RW, false);
         }
     }
 
@@ -479,7 +521,7 @@ impl<'a> Engine<'a> {
         if self.g.gemm_on && self.by_groups && std::env::var("FN_LM").map_or(true, |v| v != "0") {
             return self.read_lm(toks, chunk, head);
         }
-        self.rows(chunk);
+        self.rows(chunk, chunk);
         let mut last = 0;
         for part in toks.chunks(chunk) {
             self.chunk(part);
@@ -544,11 +586,20 @@ impl<'a> Engine<'a> {
         // asked for as soon as its routers have picked them and read while the next stretches' first part is
         // worked out, where one stretch had the graphics processor wait for all of a block's reads (866 tokens:
         // 1 s of its work beside 2.5 s of reading).
-        let pipe = !ahead && std::env::var("FN_PIPE").map_or(true, |v| v != "0");
+        // (an arena with room for every expert of every block reads each once: then one stretch, whose products
+        // have more groups to keep the graphics processor busy — 866 tokens on the M3 Ultra: 459 tok/s in four
+        // stretches, 581 in one)
+        let all_held = self.arena.classes.iter().all(|c| c.n >= 512 * c.layers);
+        let pipe = !ahead && std::env::var("FN_PIPE").map_or(!all_held, |v| v != "0");
         let parts = std::env::var("FN_PIPE_PARTS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|p| *p > 0).unwrap_or(4);
         let cap = if pipe { cap.min(n.div_ceil(parts).next_multiple_of(64).max(128)) } else { cap };
         let cap = cap.min(n).max(1);
-        self.rows(cap);
+        // the experts of up to `ecap` tokens at once: an expert's matrices are then multiplied with more of its
+        // tokens' vectors at a time, while the blocks' first parts keep their stretches (the attention's lists
+        // grow with a stretch). FN_ESTRETCH; unsaid: 8,192 where the arena holds every expert, else `cap`. On the
+        // M3 Ultra, 7,495 tokens: the experts 4.7 s → 3.9, 646 tok/s → 701.
+        let ecap = std::env::var("FN_ESTRETCH").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(if all_held { 8192 } else { 0 }).max(cap).min(n);
+        self.rows(cap, ecap);
         let cap = self.bt.as_ref().unwrap().cap.min(cap);
         let (ra, xa, inja) = (self.g.bytes(n * RW * 4), self.g.bytes(n * N * 4), self.g.bytes(n * HC * 4));
         if !self.scan {
@@ -569,7 +620,40 @@ impl<'a> Engine<'a> {
         }
         self.toks.extend_from_slice(toks);
         self.clear_flag();
+        // the prompt's rows of the n-gram table, read once (they are the tokens' own, the same for every block that
+        // has an n-gram block) and on several threads, a token's rows being its own: 7,495 tokens, 0.13 s → 0.01
+        let ple_all: Vec<f32> = if (0..self.n_layer).any(|il| self.has_ple(il)) {
+            let mut v = vec![0f32; n * N];
+            let per = n.div_ceil(std::thread::available_parallelism().map_or(8, |c| c.get()).min(16)).max(1);
+            let (c, m, all) = (&self.c, self.m, &self.toks);
+            std::thread::scope(|sc| {
+                for (w, part) in v.chunks_mut(per * N).enumerate() {
+                    sc.spawn(move || {
+                        for (k, o) in part.chunks_mut(N).enumerate() {
+                            let at = pos0 + w * per + k;
+                            let prev: Vec<Option<i64>> = (1..c.ple_gram).map(|back| at.checked_sub(back).map(|q| all[q])).collect();
+                            let pe: Vec<f32> = ple_rows(c, all[at], &prev).iter().flat_map(|r| rows(m, "per_layer_token_embd.weight", *r, 1)).collect();
+                            o.copy_from_slice(&pe);
+                        }
+                    });
+                }
+            });
+            v
+        } else {
+            Vec::new()
+        };
         let scale = self.sh.freq.powf(-2.0 / self.sh.n_rot as f32);
+        // and the turns of the tokens' places, the same for every attention block
+        let mut cs_all: Vec<f32> = Vec::with_capacity(n * 64);
+        for i in 0..n {
+            let mut theta = (pos0 + i) as f32;
+            let at = cs_all.len();
+            for _ in 0..self.sh.n_rot / 2 {
+                cs_all.extend([theta.cos(), theta.sin()]);
+                theta *= scale;
+            }
+            cs_all.resize(at + 64, 0.0);
+        }
         let mut keep: Vec<Vec<u32>> = Vec::new();
         for il in 0..self.n_layer {
             let state = self.is_state(il);
@@ -580,23 +664,10 @@ impl<'a> Engine<'a> {
                     // what the host reads for the stretch: the n-gram table's rows, the turns of the tokens' places
                     let b = self.bt.as_ref().unwrap();
                     if self.has_ple(il) {
-                        for i in 0..nt {
-                            let at = p0 + i;
-                            let prev: Vec<Option<i64>> = (1..self.c.ple_gram).map(|back| at.checked_sub(back).map(|q| self.toks[q])).collect();
-                            let pe: Vec<f32> = ple_rows(&self.c, self.toks[at], &prev).iter().flat_map(|r| rows(self.m, "per_layer_token_embd.weight", *r, 1)).collect();
-                            put(&b.emb, i * N, &pe);
-                        }
+                        put(&b.emb, 0, &ple_all[c0 * N..(c0 + nt) * N]);
                     }
                     if !state {
-                        for i in 0..nt {
-                            let mut theta = (p0 + i) as f32;
-                            let mut cs = Vec::with_capacity(64);
-                            for _ in 0..self.sh.n_rot / 2 {
-                                cs.extend([theta.cos(), theta.sin()]);
-                                theta *= scale;
-                            }
-                            put(&b.cs, i * 64, &cs);
-                        }
+                        put(&b.cs, 0, &cs_all[c0 * 64..(c0 + nt) * 64]);
                     }
                 }
                 let picks: Vec<bool> = (0..nt).map(|i| !state && self.picks_blocks(il, p0 + i)).collect();
@@ -755,17 +826,21 @@ impl<'a> Engine<'a> {
             };
             let limit = if fit_all { room } else { (room / 2).max(10) };
             let mut passes: Vec<(usize, usize, usize, Vec<u32>)> = Vec::new();
-            for c0 in (0..n).step_by(cap) {
-                let nt = cap.min(n - c0);
+            for c0 in (0..n).step_by(ecap) {
+                let nt = ecap.min(n - c0);
                 let sel = &sel_all[c0 * 10..(c0 + nt) * 10];
                 let mut from = 0;
                 while from < nt {
                     let mut ids: Vec<u32> = Vec::new();
+                    let mut have = [false; 512];
                     let mut to = from;
                     while to < nt {
-                        let new: Vec<u32> = sel[to * 10..to * 10 + 10].iter().filter(|e| !ids.contains(e)).cloned().collect();
+                        let new: Vec<u32> = sel[to * 10..to * 10 + 10].iter().filter(|e| !have[**e as usize]).cloned().collect();
                         if ids.len() + new.len() > limit {
                             break;
+                        }
+                        for e in &new {
+                            have[*e as usize] = true;
                         }
                         ids.extend(new);
                         to += 1;
@@ -777,7 +852,7 @@ impl<'a> Engine<'a> {
             }
             for pi in 0..passes.len() {
                 let (c0, from, to) = (passes[pi].0, passes[pi].1, passes[pi].2);
-                let nt = cap.min(n - c0);
+                let nt = ecap.min(n - c0);
                 let sel = &sel_all[c0 * 10..(c0 + nt) * 10];
                 if from == 0 {
                     put(&self.bt.as_ref().unwrap().sw, 0, &sw_all[c0 * 12..(c0 + nt) * 12]);

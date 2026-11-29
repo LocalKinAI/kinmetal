@@ -399,7 +399,7 @@ pub fn write(m: &Model, dir: &str, want: usize) {
         // every block's steps of one kind in ONE command buffer, run 12 times back to back: what the kind costs a
         // token without a hand-over between (the conversation's state is spoilt by it: nothing is run after)
         let pos = e.toks.len();
-        let best = |f: &dyn Fn(&metal::ComputeCommandEncoderRef)| (0..12).map(|_| e.g.run(|enc| f(enc))).fold(f64::MAX, f64::min) * 1e3;
+        let best = |f: &dyn Fn(&metal::ComputeCommandEncoderRef)| (0..12).map(|_| { e.clear_flag(); e.g.run(|enc| f(enc)) }).fold(f64::MAX, f64::min) * 1e3;
         let n = e.n_layer;
         println!("  a token's steps by kind, each kind's in one command buffer (the conversation {pos} tokens long), ms:");
         println!("    {:<52} {:>7.2}", "the 97 mixes", best(&|enc| { for il in 0..n { e.e_mix(enc, &format!("blk.{il}.hc_attn")); e.e_mix(enc, &format!("blk.{il}.hc_ffn")); } e.e_mix(enc, "output_hc"); }));
