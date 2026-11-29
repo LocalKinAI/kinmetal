@@ -136,6 +136,41 @@ struct Seat {
     /// the first cell of the conversation's first picture: from there on its cells' places are not their count
     /// (`Ornith::lay`), and the head for guessing ahead, which reads tokens, is not asked
     pictured: Option<usize>,
+    /// More places to go back to, along a long conversation: after how many tokens, and what the state layers
+    /// kept there (`Ornith::take`), in order. The two `marks` serve the turn that follows a turn; these serve
+    /// a request that parts from the conversation anywhere else — an earlier turn written again, another
+    /// question about the same long text — which was read again from the system's turn (a conversation of
+    /// 59,000 tokens: 53 s) and is read from the last of these before the parting.
+    rungs: Vec<(usize, crate::ornith_gpu::Rung)>,
+}
+
+/// How many tokens at least lie between two of a seat's `rungs` (KGPU_RUNG; 0: none are made). One is made
+/// where a stretch of reading ends anyway, so the reading is cut where it was cut before and a reply is the
+/// same to the bit; they are that far apart or a stretch more.
+fn rung_step() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("KGPU_RUNG").ok().and_then(|v| v.parse().ok()).unwrap_or(2048))
+}
+
+/// How many megabytes all the seats' rungs may take together (KGPU_RUNG_MB; a thirty-second of the machine's
+/// memory otherwise: 3 GB of 96, 1.5 of 48). A rung is what the state layers keep whole, 225 MB for ornith, in
+/// memory of our own that the system may put away: beyond this the rungs are thinned (`thin`).
+fn rung_room() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("KGPU_RUNG_MB").ok().and_then(|v| v.parse().ok()).unwrap_or((crate::ornith_gpu::memory() >> 25) as usize))
+}
+
+/// While the seats' rungs are more than `most`: the seat with the most of them gives one up, the one whose
+/// neighbours lie closest together, so that what is left stays evenly spread; the last of a seat goes only
+/// when it is the only one.
+fn thin(seats: &mut [Seat], most: usize) {
+    while seats.iter().map(|s| s.rungs.len()).sum::<usize>() > most {
+        let Some(s) = seats.iter_mut().max_by_key(|s| s.rungs.len()).filter(|s| !s.rungs.is_empty()) else { return };
+        let n = s.rungs.len();
+        let gap = |k: usize| s.rungs[k + 1].0 - if k > 0 { s.rungs[k - 1].0 } else { 0 };
+        let k = (0..n - 1).min_by_key(|k| gap(*k)).unwrap_or(0);
+        s.rungs.remove(k);
+    }
 }
 
 /// Whether a reply is being written with the head's guesses (two positions a go: see `Ornith::guess_pair`).
@@ -325,6 +360,8 @@ impl Engine<'_> {
             let same = s.seen.iter().zip(&ids).take_while(|(a, b)| a == b).count();
             let mut ways = vec![(same, None)];
             ways.extend(s.marks.iter().enumerate().filter_map(|(m, at)| at.map(|at| (at, Some(m)))));
+            // (a rung is told from a mark by its number, the marks' count and up)
+            ways.extend(s.rungs.iter().enumerate().map(|(k, (at, _))| (*at, Some(crate::ornith_gpu::MARKS + k))));
             for (keep, mark) in ways {
                 let whole = mark.is_some() || keep == s.seen.len();
                 if keep > 0 && keep <= same && whole && keep < ids.len() && best.map_or(true, |(_, b, _)| keep > b) {
@@ -350,7 +387,10 @@ impl Engine<'_> {
         let (i, same) = match best {
             Some((i, keep, mark)) => {
                 if let Some(m) = mark {
-                    self.gpu.back(i, m);
+                    match m.checked_sub(crate::ornith_gpu::MARKS) {
+                        None => self.gpu.back(i, m),
+                        Some(k) => self.gpu.put(i, &self.seats[i].rungs[k].1),
+                    }
                     let s = &mut self.seats[i];
                     s.seen.truncate(keep);
                     // a place further on than this one is no longer of this conversation
@@ -359,6 +399,7 @@ impl Engine<'_> {
                             *other = None;
                         }
                     }
+                    s.rungs.retain(|(at, _)| *at <= keep);
                 }
                 (i, keep)
             }
@@ -367,6 +408,7 @@ impl Engine<'_> {
                 self.gpu.reset(i);
                 self.seats[i].seen.clear();
                 self.seats[i].marks = [None; 2];
+                self.seats[i].rungs.clear();
                 (i, 0)
             }
         };
@@ -484,6 +526,11 @@ impl Engine<'_> {
             if run.at == run.turn {
                 self.gpu.keep(i, 1);
                 s.marks[1] = Some(run.at);
+            }
+            let step = rung_step();
+            if step > 0 && run.at < last && run.at >= s.rungs.last().map_or(0, |(at, _)| *at) + step {
+                s.rungs.push((run.at, self.gpu.take(i)));
+                thin(&mut self.seats, (rung_room() << 20) / self.gpu.rung_bytes().max(1));
             }
         }
         let rows: Vec<(usize, usize)> = self.seats.iter().enumerate().filter_map(|(i, s)| s.run.as_ref().filter(|r| !reading(r) && (!r.job.choose || r.pending)).map(|r| (i, r.feed))).collect();

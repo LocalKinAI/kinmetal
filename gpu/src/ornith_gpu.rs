@@ -586,6 +586,14 @@ pub(crate) struct Nextn {
 /// Places a conversation has for copies of what its state layers keep (see `keep`).
 pub const MARKS: usize = 2;
 
+/// What the state layers keep of one conversation, copied out of the graphics processor's memory (see
+/// `Ornith::take`).
+pub struct Rung {
+    hist: Vec<u8>,
+    state: Vec<u8>,
+}
+
+
 pub struct Ornith {
     pub c: Cfg,
     pub n_ctx: usize,
@@ -1318,6 +1326,45 @@ impl Ornith {
             // SAFETY: the buffer holds that stretch, and the graphics processor is not at work when this is called
             unsafe { std::ptr::write_bytes((b.contents() as *mut u8).add(slot * per * 4), 0, per * 4) };
         }
+    }
+
+    /// What the state layers have kept of conversation `slot`, copied to memory of our own: a place to go back
+    /// to (`put`) that is not of the graphics processor's memory, so a long conversation can have one every
+    /// few thousand tokens and a short one pays nothing.
+    pub fn take(&self, slot: usize) -> Rung {
+        assert!(slot < self.slots);
+        self.settle();
+        let part = |b: &Buffer, per: usize| {
+            // SAFETY: the buffer holds that stretch, and every order sent has been waited for (`settle`)
+            unsafe { std::slice::from_raw_parts((b.contents() as *const u8).add(slot * per * 4), per * 4) }.to_vec()
+        };
+        Rung { hist: part(&self.hist, self.hs), state: part(&self.state, self.ss) }
+    }
+
+    /// How many bytes one `take` keeps.
+    pub fn rung_bytes(&self) -> usize {
+        (self.hs + self.ss) * 4
+    }
+
+    /// The state layers of conversation `slot` as they were when `take` copied them. (As `back`: the tokens
+    /// taken in since are forgotten, and attention's keys and values need no putting back.)
+    pub fn put(&self, slot: usize, kept: &Rung) {
+        assert!(slot < self.slots && kept.hist.len() == self.hs * 4 && kept.state.len() == self.ss * 4);
+        self.settle();
+        for (b, per, from) in [(&self.hist, self.hs, &kept.hist), (&self.state, self.ss, &kept.state)] {
+            // SAFETY: the buffer holds that stretch, and every order sent has been waited for (`settle`)
+            unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), (b.contents() as *mut u8).add(slot * per * 4), per * 4) };
+        }
+    }
+
+    /// Every order sent so far has been carried out: the queue takes them in turn, and this waits for one
+    /// sent last.
+    fn settle(&self) {
+        objc::rc::autoreleasepool(|| {
+            let cb = self.queue.new_command_buffer();
+            cb.commit();
+            cb.wait_until_completed();
+        });
     }
 
     /// What the state layers have kept of conversation `slot` copied aside, to its place `mark` (fewer than MARKS).
