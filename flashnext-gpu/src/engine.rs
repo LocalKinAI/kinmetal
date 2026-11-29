@@ -194,6 +194,14 @@ impl<'a> Engine<'a> {
         }
         let mut arena = Arena::new(Some(&g.dev), m, arena_bytes, readers);
         let abuf = arena.buf.clone().unwrap();
+        // (where every expert has room, a prompt's products by kernels built for one kind of weight each, the
+        // same arithmetic with nothing to decide in the loop: the M3 Ultra's 385 / 672 / 866-token prompts
+        // 610 → 628, 683 → 702, 715 → 733 tok/s; on the laptop they gave nothing and cost a second at the first
+        // prompt. FN_KIND=1 or 0 says.)
+        let mut g = g;
+        if std::env::var("FN_KIND").is_err() && arena.classes.iter().all(|c| c.n >= 512 * c.layers) {
+            g.by_kind = true;
+        }
         // the map the graphics processor's router looks experts up in (kept by the arena as it brings experts in
         // and gives them up), and each layer's places
         let (sel, smap, lay) = (g.bytes(n_layer * 10 * 4), g.bytes(n_layer * 512 * 4), g.bytes(n_layer * 96));

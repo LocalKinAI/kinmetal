@@ -224,6 +224,11 @@ impl Arena {
         self.ensure_how(l, ids, None, false).1
     }
 
+    /// How many experts are in the arena (read, or being read).
+    pub fn held(&self) -> usize {
+        self.map.len()
+    }
+
     /// The experts of layer `l` not in the arena (nor being read).
     pub fn missing(&self, l: usize) -> Vec<u32> {
         (0..512u32).filter(|e| !self.map.contains_key(&(l as u16, *e as u16))).collect()

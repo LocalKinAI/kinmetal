@@ -157,7 +157,7 @@ pub struct Gpu {
     /// and the first prompt waits a second for their building)
     lib4: Option<Library>,
     k4: std::cell::RefCell<HashMap<(&'static str, u32), ComputePipelineState>>,
-    by_kind: bool,
+    pub(crate) by_kind: bool,
 }
 
 pub fn size(n: u64) -> MTLSize {
@@ -187,7 +187,7 @@ impl Gpu {
         let lib = dev.new_library_with_source(&src, &CompileOptions::new()).unwrap_or_else(|e| panic!("the graphics processor's program: {e}"));
         let mut k = HashMap::new();
         let mut most = u64::MAX;
-        for name in ["mv", "mvt", "gateup", "down", "mvn", "gateup2", "down2", "gnorm", "mixmid", "mixout", "combine", "copyf", "conv", "delta", "aprep", "ascore", "asoft", "amix", "plegate", "pleconv", "mvmix", "combnorm", "plegateb", "pleconvb", "plering", "route", "gnormw", "mvnb", "shact", "egather", "eadd", "convb", "histb", "gnormb", "deltab", "aprepb", "ascoreb", "asoftb", "amixb", "ascorel", "asoftl", "amixl", "asl", "amixt", "asoftz", "agate", "ipool", "ichoose", "dattn", "dattn32", "dattn16", "dcomb"] {
+        for name in ["mv", "mvt", "gateup", "down", "mvn", "gateup2", "down2", "gnorm", "mixmid", "mixout", "combine", "copyf", "conv", "delta", "aprep", "ascore", "asoft", "amix", "plegate", "pleconv", "mvmix", "combnorm", "egroup", "copyu", "plegateb", "pleconvb", "plering", "route", "gnormw", "mvnb", "shact", "egather", "eadd", "convb", "histb", "gnormb", "deltab", "aprepb", "ascoreb", "asoftb", "amixb", "ascorel", "asoftl", "amixl", "asl", "amixt", "asoftz", "agate", "ipool", "ichoose", "dattn", "dattn32", "dattn16", "dcomb"] {
             if name == "route" || name == "gnormw" || name == "ichoose" || name == "dattn" {
                 let p = dev.new_compute_pipeline_state_with_function(&lib.get_function(name, None).unwrap()).unwrap();
                 assert!(p.max_total_threads_per_threadgroup() >= 1024, "{name}: a threadgroup of 1024 threads is not allowed");
@@ -562,10 +562,24 @@ impl Gpu {
     /// vectors lie `xs` floats apart in `x`, their results `os` apart in `out` from `ooff` on. `wide`: tiles of 32.
     #[allow(clippy::too_many_arguments)]
     pub fn gemm_e(&self, enc: &ComputeCommandEncoderRef, arena: &Buffer, tiles: (&Buffer, u64), n_tiles: usize, part: u32, kind: u32, rows: usize, cols: usize, x: (&Buffer, usize), n_ent: usize, out: (&Buffer, usize, usize), per: usize) {
-        assert!(cols % 32 == 0 && matches!(kind, 12 | 13 | 14 | 23 | 20 | 8 | 30 | 18 | 21 | 22 | 42), "a matrix the matrix products are not written for");
         if n_tiles == 0 {
             return;
         }
+        self.gemm_e_set(enc, arena, tiles, part, kind, rows, cols, x, n_ent, out, per);
+        enc.dispatch_thread_groups(MTLSize { width: n_tiles as u64, height: (rows as u64).div_ceil(64), depth: 1 }, MTLSize { width: 128, height: 1, depth: 1 });
+    }
+
+    /// `gemm_e` with its grid (tiles, row groups, 1) read from `grid` where the graphics processor wrote it
+    /// (model.metal's `egroup`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_e_ind(&self, enc: &ComputeCommandEncoderRef, arena: &Buffer, tiles: (&Buffer, u64), grid: (&Buffer, u64), part: u32, kind: u32, rows: usize, cols: usize, x: (&Buffer, usize), n_ent: usize, out: (&Buffer, usize, usize), per: usize) {
+        self.gemm_e_set(enc, arena, tiles, part, kind, rows, cols, x, n_ent, out, per);
+        enc.dispatch_thread_groups_indirect(grid.0, grid.1, MTLSize { width: 128, height: 1, depth: 1 });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_e_set(&self, enc: &ComputeCommandEncoderRef, arena: &Buffer, tiles: (&Buffer, u64), part: u32, kind: u32, rows: usize, cols: usize, x: (&Buffer, usize), n_ent: usize, out: (&Buffer, usize, usize), per: usize) {
+        assert!(cols % 32 == 0 && matches!(kind, 12 | 13 | 14 | 23 | 20 | 8 | 30 | 18 | 21 | 22 | 42), "a matrix the matrix products are not written for");
         let kernel = match (self.half, per) {
             (true, 64) => "gemm_e64h",
             (true, 32) => "gemm_e32h",
@@ -591,7 +605,6 @@ impl Gpu {
         enc.set_buffer(2, Some(tiles.0), tiles.1);
         enc.set_buffer(3, Some(xh.as_ref().unwrap_or(x.0)), 0);
         enc.set_buffer(4, Some(out.0), 0);
-        enc.dispatch_thread_groups(MTLSize { width: n_tiles as u64, height: (rows as u64).div_ceil(64), depth: 1 }, MTLSize { width: 128, height: 1, depth: 1 });
     }
 
     /// `mvnb` by the units (model.metal's mvnb).
@@ -681,7 +694,7 @@ impl Gpu {
         for (i, (b, off)) in bufs.iter().enumerate() {
             enc.set_buffer(1 + i as u64, Some(b), *off);
         }
-        if kernel == "route" {
+        if kernel == "route" || kernel == "egroup" {
             // (one threadgroup, a thread an expert)
             enc.dispatch_thread_groups(size(n as u64), size(512));
             return;

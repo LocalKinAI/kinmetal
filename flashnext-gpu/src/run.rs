@@ -346,6 +346,15 @@ pub fn write(m: &Model, dir: &str, want: usize) {
     let gb = arena_gb(&g);
     let t_load = std::time::Instant::now();
     let mut e = Engine::new(m, g, (gb * 1e9) as u64, 6, 8192);
+    if std::env::var("FN_WARM").map_or(false, |v| v == "1") {
+        // (every expert read in first, as the server does where they all fit)
+        let t = std::time::Instant::now();
+        let mut k = 0;
+        while e.warm_layer() {
+            k += 1;
+        }
+        println!("  every expert read in first: {k} blocks in {:.1} s", t.elapsed().as_secs_f64());
+    }
     println!("{dir}: a prompt of {n} tokens; the model ready in {:.1} s; wired memory of the machine {w0:.1} GB before, {:.1} GB now; this program resident {:.1} GB", t_load.elapsed().as_secs_f64(), vm().0, rss());
     let name = dir.trim_end_matches('/').rsplit('/').next().unwrap().to_string();
     let mut ours_first: Vec<i64> = Vec::new();
@@ -476,6 +485,15 @@ pub fn readcheck(m: &Model, dir: &str, chunk: usize, want: usize) {
     let gb = arena_gb(&g);
     let (w0, c0) = vm();
     let mut e = Engine::new(m, g, (gb * 1e9) as u64, 6, 8192);
+    if std::env::var("FN_WARM").map_or(false, |v| v == "1") {
+        // (every expert read in first, as the server does where they all fit)
+        let t = std::time::Instant::now();
+        let mut k = 0;
+        while e.warm_layer() {
+            k += 1;
+        }
+        println!("  every expert read in first: {k} blocks in {:.1} s", t.elapsed().as_secs_f64());
+    }
     let snap = |e: &Engine| -> Vec<(String, Vec<f32>)> {
         let mut v = vec![("state layers' state".to_string(), get(&e.st, 0, e.st.length() as usize / 4)), ("state layers' history".to_string(), get(&e.hist, 0, e.hist.length() as usize / 4)), ("n-gram history".to_string(), get(&e.pn, 0, e.pn.length() as usize / 4)), ("the last token's logits".to_string(), get(&e.logits, 0, e.n_vocab))];
         let cell = e.sh.kv_heads * e.sh.head;

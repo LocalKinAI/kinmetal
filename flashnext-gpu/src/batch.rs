@@ -65,6 +65,10 @@ pub struct Rows {
     pos: Buffer,
     /// the tiles of the experts' products (gemm.metal's Tile: 32 bytes each)
     tiles: Buffer,
+    /// the experts' orders' grids where the graphics processor groups the experts (`egroup`: three runs of tiles
+    /// for each of the three parts), and each block's last token's picks
+    grid: Buffer,
+    lsel: Buffer,
     /// a stretch's attention scores: for each token and head, a number a cell (made when an attention layer first wants it)
     scb: Option<Buffer>,
     /// a stretch's tokens' lists of cells (`lmax` numbers of room a token), how many each has, and their scores
@@ -73,6 +77,15 @@ pub struct Rows {
     lcnt: Buffer,
     scl: Option<Buffer>,
     lmax: usize,
+}
+
+/// A run of tiles for the experts' products: where it begins in the tiles' buffer, how many tiles (None: as many
+/// as the graphics processor wrote into the grid), their width, and which of the three runs it is.
+struct Set {
+    at: u64,
+    n: Option<usize>,
+    w: usize,
+    class: usize,
 }
 
 impl<'a> Engine<'a> {
@@ -93,7 +106,7 @@ impl<'a> Engine<'a> {
             sw: fl(ecap * 12), sel: self.g.bytes(cap * 10 * 4), offs: self.g.bytes(cap * 20 * 8), doff: self.g.bytes(cap * 10 * 8), emb: fl(cap * N), pk: fl(cap * (RW + N)), pq: fl(cap * RW), pg: fl(cap * RW),
             pgate: fl(cap * 8), cs: fl(cap * 64), mask: fl(cap * self.ncap), shgu: fl(ecap * 2 * FF),
             xg: fl(ecap * 10 * N), gu: fl(ecap * 10 * 2 * FF), ea: fl(ecap * 10 * FF), ye: fl(ecap * 10 * N), shx: fl(ecap * FF), osh: fl(ecap * N),
-            ent: self.g.bytes(ecap * 10 * 4), pos: self.g.bytes(ecap * 10 * 4), tiles: self.g.bytes((ecap * 10 + 512) * 32), scb: None, lst: None, lcnt: self.g.bytes(cap * 4), scl: None, lmax: 0,
+            ent: self.g.bytes(ecap * 10 * 4), pos: self.g.bytes(ecap * 10 * 4), tiles: self.g.bytes((ecap * 10 + 1536) * 32), grid: self.g.bytes(256), lsel: self.g.bytes(64 * 10 * 4), scb: None, lst: None, lcnt: self.g.bytes(cap * 4), scl: None, lmax: 0,
         });
     }
 
@@ -252,12 +265,8 @@ impl<'a> Engine<'a> {
     fn b_experts_g(&self, enc: &ComputeCommandEncoderRef, il: usize, x: Option<&Buffer>, x_from: usize, from: usize, to: usize, groups: &[(crate::arena::Place, usize, usize)]) {
         let (b, g) = (self.bt.as_ref().unwrap(), &self.g);
         let x = x.unwrap_or(&b.x);
-        let l = &self.arena.layers[il];
-        let t = |s: &str| format!("blk.{il}.{s}");
-        let (gs, us, ds) = (self.wt(&t("ffn_gate_shexp.weight")), self.wt(&t("ffn_up_shexp.weight")), self.wt(&t("ffn_down_shexp.weight")));
         let (nt, n_ent) = (to - from, (to - from) * 10);
         g.small(enc, "egather", &su(&[N as u32, n_ent as u32], &[]), &[(x, 0), (&b.ent, 0), (&b.xg, 0)], n_ent * N, false);
-        // the tiles: an expert's entries, sixteen (or thirty-two) to a tile
         // Tiles of 32, and what is left of an expert's entries in a tile of 16, or of 8 for 8 or fewer: a tile's
         // product is as wide as its kind of tile whatever it holds, and a short prompt gives an expert a few
         // entries (385 tokens: 7 or 8). On the M3 Ultra, 385 / 672 / 866 / 7,495 tokens: 515 → 556, 588 → 645,
@@ -277,21 +286,53 @@ impl<'a> Engine<'a> {
             }
         }
         let mut at = 0u64;
-        let mut sets: Vec<((&Buffer, u64), usize, usize)> = Vec::new();
-        for (k, w) in by.iter().zip([per, 16, 8]) {
+        let mut sets: Vec<Set> = Vec::new();
+        for (class, (k, w)) in by.iter().zip([per, 16, 8]).enumerate() {
             // SAFETY: the buffer holds a tile for every entry and every expert, and the graphics processor is not at work
             unsafe { std::ptr::copy_nonoverlapping(k.as_ptr() as *const u8, (b.tiles.contents() as *mut u8).add(at as usize), k.len() * 32) };
-            sets.push(((&b.tiles, at), k.len(), w));
+            sets.push(Set { at, n: Some(k.len()), w, class });
             at += (k.len() * 32) as u64;
         }
-        for (part, rows, cols, x, out) in [(0u32, FF, N, (&b.xg, N), (&b.gu, 0, 2 * FF)), (1, FF, N, (&b.xg, N), (&b.gu, FF, 2 * FF))] {
-            for (tl, n, w) in &sets {
-                g.gemm_e(enc, &self.abuf, *tl, *n, part, l.parts[part as usize].kind, rows, cols, x, n_ent, out, *w);
+        self.b_experts_rest(enc, il, Some(x), x_from, from, nt, &sets);
+    }
+
+    /// The experts of a stretch's `nt` tokens grouped by the graphics processor (model.metal's `egroup`): their
+    /// vectors in `x` from row `x_from`, their picks in the stretch's `sel`. Only where every expert is in the arena.
+    fn b_experts_gpu(&self, enc: &ComputeCommandEncoderRef, il: usize, x: &Buffer, x_from: usize, nt: usize) {
+        let (b, g) = (self.bt.as_ref().unwrap(), &self.g);
+        let room = (b.ecap * 10 / 17 + 2).max(512);
+        let eight = std::env::var("FN_TMIX8").map_or(true, |v| v != "0");
+        let p = su(&[(nt * 10) as u32, il as u32, crate::arena::PG as u32, x_from as u32, room as u32, FF.div_ceil(64) as u32, N.div_ceil(64) as u32, eight as u32], &[]);
+        g.small(enc, "egroup", &p, &[(&b.sel, 0), (&self.smap, 0), (&self.lay, 0), (&b.ent, 0), (&b.pos, 0), (&b.tiles, 0), (&b.grid, 0)], 1, true);
+        let sets: Vec<Set> = [32usize, 16, 8].iter().enumerate().map(|(class, w)| Set { at: (class * room * 32) as u64, n: None, w: *w, class }).collect();
+        self.b_experts_rest(enc, il, Some(x), x_from, 0, nt, &sets);
+    }
+
+    /// The experts' products once their entries and tiles are made (by the host or by `egroup`), then the expert
+    /// every token goes through, and the sum (`eadd`) into `out`.
+    #[allow(clippy::too_many_arguments)]
+    fn b_experts_rest(&self, enc: &ComputeCommandEncoderRef, il: usize, x: Option<&Buffer>, x_from: usize, from: usize, nt: usize, sets: &[Set]) {
+        let (b, g) = (self.bt.as_ref().unwrap(), &self.g);
+        let x = x.unwrap_or(&b.x);
+        let l = &self.arena.layers[il];
+        let t = |s: &str| format!("blk.{il}.{s}");
+        let (gs, us, ds) = (self.wt(&t("ffn_gate_shexp.weight")), self.wt(&t("ffn_up_shexp.weight")), self.wt(&t("ffn_down_shexp.weight")));
+        let n_ent = nt * 10;
+        if sets.iter().any(|s| s.n.is_none()) {
+            g.small(enc, "egather", &su(&[N as u32, n_ent as u32], &[]), &[(x, 0), (&b.ent, 0), (&b.xg, 0)], n_ent * N, false);
+        }
+        let gemm = |part: u32, rows: usize, cols: usize, xv: (&Buffer, usize), out: (&Buffer, usize, usize), s: &Set| match s.n {
+            Some(n) => g.gemm_e(enc, &self.abuf, (&b.tiles, s.at), n, part, l.parts[part as usize].kind, rows, cols, xv, n_ent, out, s.w),
+            None => g.gemm_e_ind(enc, &self.abuf, (&b.tiles, s.at), (&b.grid, ((part as usize * 3 + s.class) * 12) as u64), part, l.parts[part as usize].kind, rows, cols, xv, n_ent, out, s.w),
+        };
+        for (part, out) in [(0u32, (&b.gu, 0, 2 * FF)), (1, (&b.gu, FF, 2 * FF))] {
+            for s in sets {
+                gemm(part, FF, N, (&b.xg, N), out, s);
             }
         }
         g.small(enc, "shact", &su(&[n_ent as u32, FF as u32, 2 * FF as u32, FF as u32, 0], &[]), &[(&b.gu, 0), (&b.ea, 0)], n_ent * FF, false);
-        for (tl, n, w) in &sets {
-            g.gemm_e(enc, &self.abuf, *tl, *n, 2, l.parts[2].kind, N, FF, (&b.ea, FF), n_ent, (&b.ye, 0, N), *w);
+        for s in sets {
+            gemm(2, N, FF, (&b.ea, FF), (&b.ye, 0, N), s);
         }
         // the expert every token goes through
         g.mvnb(enc, &[(gs, from * 2 * FF, 2 * FF), (us, from * 2 * FF + FF, 2 * FF)], (x, x_from * N, N), &b.shgu, nt);
@@ -571,6 +612,66 @@ impl<'a> Engine<'a> {
         g.small(enc, "copyf", &su(&[(b.cap * LOW) as u32, (c0 * HC) as u32, (nt * HC) as u32], &[]), &[(&b.lo, 0), (inja, 0)], nt * HC, false);
     }
 
+    /// `read_lm` for a prompt of one stretch (`n` tokens from `pos0`) whose experts are all in the arena: every block's
+    /// first part, its experts grouped on the graphics processor (`b_experts_gpu`), the streams taking their result,
+    /// all in one command buffer: the host has nothing to do between a router and its experts. The same orders as
+    /// read_lm's, in the same turn (the entries and tiles are the host's, made on the graphics processor), so the
+    /// same results.
+    #[allow(clippy::too_many_arguments)]
+    fn read_one(&mut self, n: usize, pos0: usize, ra: &Buffer, xa: &Buffer, inja: &Buffer, ple_all: &[f32], cs_all: &[f32]) {
+        let (nt, p0) = (n, pos0);
+        {
+            let b = self.bt.as_ref().unwrap();
+            if (0..self.n_layer).any(|il| self.has_ple(il)) {
+                put(&b.emb, 0, &ple_all[..nt * N]);
+            }
+            put(&b.cs, 0, &cs_all[..nt * 64]);
+        }
+        if self.scan && (0..self.n_layer).any(|il| !self.is_state(il)) {
+            // (every token's cells: all up to its own, the same for every attention block)
+            let lists: Vec<Vec<u32>> = (0..nt).map(|i| (0..=(p0 + i) as u32).collect()).collect();
+            self.lists_put(&lists, p0 + nt);
+        }
+        let none = vec![false; nt];
+        self.run(|e, enc| {
+            for il in 0..e.n_layer {
+                let b = e.bt.as_ref().unwrap();
+                e.g.small(enc, "copyf", &su(&[0, 0, (nt * RW) as u32], &[]), &[(ra, 0), (&b.r, 0)], nt * RW, false);
+                if e.has_ple(il) {
+                    e.b_ple(enc, il, p0, nt);
+                }
+                e.b_mix(enc, &format!("blk.{il}.hc_attn"), nt);
+                if e.is_state(il) {
+                    e.b_state(enc, il, p0, nt);
+                } else {
+                    e.b_attn_a(enc, il, p0, nt);
+                    if e.scan {
+                        e.b_attn_l(enc, il, p0, nt);
+                    } else {
+                        e.b_attn_b(enc, il, p0, nt, &none);
+                    }
+                }
+                e.lm_tail(enc, il, 0, nt, ra, xa, inja);
+                e.b_experts_gpu(enc, il, xa, 0, nt);
+                let b = e.bt.as_ref().unwrap();
+                e.g.small(enc, "combine", &su(&[N as u32, HC as u32, 0, 0, nt as u32], &[]), &[(ra, 0), (&b.out, 0), (inja, 0)], nt * RW, false);
+                e.g.small(enc, "copyu", &su(&[((nt - 1) * 10) as u32, (il * 10) as u32, 10], &[]), &[(&b.sel, 0), (&b.lsel, 0)], 10, false);
+            }
+        });
+        let f = {
+            // SAFETY: the flag is one number, and the graphics processor is not at work
+            unsafe { *(self.g.flag.contents() as *const u32) }
+        };
+        assert!(f == 0, "an expert of block {} was not in the arena, which was said to hold every one", f.saturating_sub(1));
+        self.chunk_passes += self.n_layer;
+        let b = self.bt.as_ref().unwrap();
+        // SAFETY: the buffer holds ten numbers a block, and the graphics processor is not at work
+        let last: Vec<u32> = unsafe { std::slice::from_raw_parts(b.lsel.contents() as *const u32, self.n_layer * 10) }.to_vec();
+        for il in 0..self.n_layer {
+            self.picks[il] = last[il * 10..il * 10 + 10].iter().map(|e| *e as usize).collect();
+        }
+    }
+
     /// A prompt read a block at a time: all its tokens through block 0, then all through block 1, and so on (in
     /// stretches of `cap` tokens, each block's recurrences going on from one stretch to the next). A block's
     /// experts are then wanted once for the whole prompt: each is read from the SSD once at most, where a prompt
@@ -653,6 +754,22 @@ impl<'a> Engine<'a> {
                 theta *= scale;
             }
             cs_all.resize(at + 64, 0.0);
+        }
+        // Every expert of every block in the arena and the prompt in one stretch with no token the indexer picks
+        // blocks for: the whole prompt in one command buffer, the experts grouped by the graphics processor
+        // (FN_EGPU=0: block by block through the host, as below).
+        let one = std::env::var("FN_EGPU").map_or(true, |v| v != "0") && std::env::var("FN_BPROF").is_err()
+            && all_held && self.arena.held() >= 512 * self.n_layer && self.arena.flying_len() == 0 && n <= cap
+            && self.tile_wide.is_none() && std::env::var("FN_TMIX").map_or(true, |v| v != "0")
+            && (0..self.n_layer).all(|il| self.is_state(il) || !self.picks_blocks(il, pos0 + n - 1));
+        if one {
+            self.read_one(n, pos0, &ra, &xa, &inja, &ple_all, &cs_all);
+            let r = get(&ra, (n - 1) * RW, RW);
+            put(&self.r, 0, &r);
+            if head {
+                self.run(|e, enc| e.e_head(enc));
+            }
+            return;
         }
         let mut keep: Vec<Vec<u32>> = Vec::new();
         for il in 0..self.n_layer {

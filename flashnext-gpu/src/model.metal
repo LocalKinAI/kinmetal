@@ -434,6 +434,109 @@ kernel void route(constant S &p [[buffer(0)]], device uint *flag [[buffer(30)]],
     }
 }
 
+// ---- a prompt's experts grouped on the graphics processor, where every expert is in the arena: a block's router
+// and its experts then follow each other with no turn of the host's between (a 385-token prompt was 97 command
+// buffers, two a block). One threadgroup of 512, a thread an expert: it counts its entries (the tokens' ten picks
+// in `sel`), the starts are summed in turn, and it writes its entries in the tokens' order as the host's grouping
+// does (`ent` the entry's row of the vectors, `pos` where each pick's result lands), its tiles as b_experts_g cuts
+// them (32 entries from the first on, what is left in a tile of 32, 16 or 8) into three runs of `u4` tiles, and
+// the runs' sizes as the grids of the experts' orders (three numbers a part and run). Its three parts' places are
+// found as the router finds them. u0 entries, u1 block, u2 a page's bytes, u3 the first entry's row, u4 a run's
+// room, u5 row groups of gate and up, u6 of down, u7 1: tiles of 8
+struct ETile {
+    ulong off[3];
+    uint start, cnt;
+};
+kernel void egroup(constant S &p [[buffer(0)]], device uint *flag [[buffer(30)]], const device uint *sel [[buffer(1)]],
+                   const device uint *smap [[buffer(2)]], const device Lay *lay [[buffer(3)]], device uint *ent [[buffer(4)]],
+                   device uint *pos [[buffer(5)]], device ETile *tiles [[buffer(6)]], device uint *grid [[buffer(7)]],
+                   uint e [[thread_index_in_threadgroup]]) {
+    if (flag[0] != 0u) return;
+    threadgroup uint cnt[512], tw[512], t16[512], t8[512], st[512];
+    // (the picks read a piece at a time into the group's memory, where every thread goes through them)
+    threadgroup ushort part[4096];
+    uint n = p.u[0], il = p.u[1], eight = p.u[7];
+    uint c = 0;
+    for (uint j0 = 0; j0 < n; j0 += 4096) {
+        uint m = min(n - j0, 4096u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = e; j < m; j += 512) part[j] = ushort(sel[j0 + j]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = 0; j < m; j++) c += uint(part[j]) == e ? 1u : 0u;
+    }
+    uint rem = c % 32u;
+    cnt[e] = c;
+    tw[e] = c / 32u + (rem > 16u ? 1u : 0u);
+    t16[e] = (rem > 0u && rem <= 16u && !(eight == 1u && rem <= 8u)) ? 1u : 0u;
+    t8[e] = (eight == 1u && rem > 0u && rem <= 8u) ? 1u : 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (e == 0) {
+        uint a = 0, b = 0, d = 0, f = 0;
+        for (uint k = 0; k < 512; k++) {
+            uint x0 = cnt[k], x1 = tw[k], x2 = t16[k], x3 = t8[k];
+            st[k] = a; tw[k] = b; t16[k] = d; t8[k] = f;
+            a += x0; b += x1; d += x2; f += x3;
+        }
+        uint tot[3] = {b, d, f};
+        for (uint q = 0; q < 3; q++) {
+            for (uint k = 0; k < 3; k++) {
+                uint at = (q * 3 + k) * 3;
+                grid[at] = tot[k];
+                grid[at + 1] = q < 2 ? p.u[5] : p.u[6];
+                grid[at + 2] = 1u;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint start = st[e], k = 0;
+    for (uint j0 = 0; j0 < n; j0 += 4096) {
+        uint m = min(n - j0, 4096u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = e; j < m; j += 512) part[j] = ushort(sel[j0 + j]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (c == 0u) continue;
+        for (uint j = 0; j < m; j++) {
+            if (uint(part[j]) == e) {
+                ent[start + k] = p.u[3] + (j0 + j) / 10u;
+                pos[j0 + j] = start + k;
+                k++;
+            }
+        }
+    }
+    if (c == 0u) return;
+    uint s = smap[il * 512 + e];
+    if (s == 0xFFFFFFFFu) {
+        flag[0] = il + 1;
+        return;
+    }
+    ulong pg = ulong(p.u[2]);
+    ulong part0 = lay[il].base + ulong(s - uint(lay[il].first)) * lay[il].slot;
+    ulong o[3];
+    for (uint q = 0; q < 3; q++) {
+        ulong off = lay[il].at[q] + ulong(e) * lay[il].per[q];
+        o[q] = part0 + (off & (pg - 1));
+        part0 += lay[il].pages[q] * pg;
+    }
+    uint room = p.u[4], iw = tw[e], i16 = t16[e], i8 = t8[e];
+    for (uint at = 0; at < c; at += 32u) {
+        uint m = min(c - at, 32u);
+        uint run = m > 16u ? 0u : (eight == 1u && m <= 8u) ? 2u : 1u;
+        uint idx = run == 0u ? iw++ : run == 1u ? i16++ : i8++;
+        device ETile &t = tiles[run * room + idx];
+        t.off[0] = o[0];
+        t.off[1] = o[1];
+        t.off[2] = o[2];
+        t.start = start + at;
+        t.cnt = m;
+    }
+}
+
+// out[u1 + i] = x[u0 + i], i < u2, as whole numbers
+kernel void copyu(constant S &p [[buffer(0)]], const device uint *flag [[buffer(30)]], const device uint *x [[buffer(1)]], device uint *out [[buffer(2)]],
+                  uint i [[thread_position_in_grid]]) {
+    if (i < p.u[2]) out[p.u[1] + i] = x[p.u[0] + i];
+}
+
 // ---- a prompt read in chunks: the same products for several tokens at once. A row of weights is gone through
 // once for a tile of 16 tokens (its bytes are read from memory once, not once a token), each token's product
 // summed exactly as `mvn` sums it (the same thread takes the same units in the same turn), so a result is the

@@ -7,8 +7,8 @@ family of model at a time. Two families today, each an engine of its own in the 
 is faster there than an engine for every model: ornith's replies are written about half again as fast
 as through llama.cpp on the same machine; Flash-Next's a quarter to a third faster on a 48 GB MacBook
 Pro, where llama.cpp has to keep its experts in host memory, and on a 96 GB Mac Studio, where llama.cpp
-holds it all on the GPU, about a tenth faster in short conversations and as fast in long ones (kinfer
-still gives it to llama.cpp there).
+holds it all on the GPU, about a tenth faster writing short conversations, as fast in long ones, and
+reading prompts as fast or faster but for one of 672 tokens (kinfer still gives it to llama.cpp there).
 
 It is the engine behind [kinfer](https://github.com/LocalKinAI/kinfer) for the models it knows:
 kinfer starts `kinmetal` for a model, hands it conversations already written out as the model reads
@@ -28,7 +28,8 @@ releases, no license yet.
   buffer where every expert has room (a few where they do not), the router on the GPU with a slot map,
   a mix's small steps inside its products; a prompt is read a block at a time with Metal 4 matrix
   products (16-bit on an M5's own units), its experts by tiles of 32, 16 and 8 of a stretch of up to
-  8,192 tokens, read ahead while the GPU works. `fngpu check | chain | write | readcheck` are its
+  8,192 tokens, read ahead while the GPU works; where every expert is in the arena, a prompt of up to
+  2,048 tokens is one command buffer, its experts grouped by the GPU. `fngpu check | chain | write | readcheck` are its
   tests.
 - Served as ornith is (the same addresses and held replies), one conversation at a time, two places
   kept to go back to (after the system's turn, where the model's last turn begins). No pictures.
@@ -76,9 +77,9 @@ server; llama.cpp through kinfer, the same prompts, the same hour):
 |---|---|---|
 | written after a 385 / 672 / 866-token prompt | 45.5–46.0 | 49.3–51.6 |
 | written after a 7,495-token prompt | 43.8–44.3 | 44.5 |
-| a 385 / 672-token prompt read | 624 / 730 | 526–556 / 645–671 |
-| a 866-token prompt read | 657 | 687–689 |
-| a 3,568 / 7,495-token prompt read | 754 / 749 | 779 / 775 |
+| a 385 / 672-token prompt read | 624 / 730 | 628 / 701 |
+| a 866-token prompt read | 657 | 734 |
+| a 3,568 / 7,495-token prompt read | 754 / 749 | 792 / 786 |
 
 It costs more memory than the llama.cpp path (about 31 GB with the model loaded against 24) and a second
 more to load again after idling on the M3 Ultra (3.6 s against 2–3).
