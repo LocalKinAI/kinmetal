@@ -2,7 +2,7 @@
 # the file holds, read where the file's bytes lie; and the arena the routed experts are kept in when the
 # machine cannot hold them all (read from the SSD as tokens ask for them). Each part is proven by itself
 # against flashnext's decoders (`fngpu parity`), timed (`fngpu speed`) and measured (`fngpu arena`).
-# A crate by itself, beside `flashnext` (which it reads the file and checks with): the engine is not touched.
+# A member of kinMetal's workspace: the program `kinmetal` serves Flash-Next with it (gpu/src/serve_fn.rs).
 [package]
 name = "flashnext-gpu"
 version = "0.0.1"
@@ -14,13 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 flashnext = { path = "../flashnext" }
-# (0.31 where kinMetal's own crate has 0.32: it is the one the laptop has by it, so nothing is fetched to
-# build this; what is used of it is the same in both)
-metal = "0.31"
+metal = "0.32"
 objc = "0.2"
 foreign-types = "0.5"
 
-[workspace]
-
-[profile.release]
-opt-level = 3

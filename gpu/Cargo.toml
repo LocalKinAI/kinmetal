@@ -10,5 +10,7 @@ path = "src/main.rs"
 [dependencies]
 kinfer-core = { path = "../infer" }
 metal = "0.32"
+flashnext = { path = "../flashnext" }
+flashnext-gpu = { path = "../flashnext-gpu" }
 objc = "0.2"
 foreign-types = "0.5"

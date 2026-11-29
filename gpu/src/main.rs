@@ -16,6 +16,7 @@ mod ornith;
 mod ornith_batch;
 mod ornith_gpu;
 mod serve;
+mod serve_fn;
 mod tools;
 
 const SRC: &str = r#"
@@ -975,7 +976,12 @@ fn main() {
         return bench::run();
     }
     if a.len() >= 3 && a[2] == "serve" {
-        return serve::serve(&a[1], a.get(3).and_then(|v| v.parse().ok()).unwrap_or(11598));
+        let port = a.get(3).and_then(|v| v.parse().ok()).unwrap_or(11598);
+        // the model the file is decides the engine: Flash-Next (qwen4exp) its own, everything else ornith's
+        if Gguf::parse_keys(map(&a[1])).map_or(false, |g| serve_fn::is_ours(&g)) {
+            return serve_fn::serve(&a[1], port);
+        }
+        return serve::serve(&a[1], port);
     }
     if a.len() >= 3 && a[2] == "xbench" {
         // the experts' product by itself, several shapes of lists (timing only)

@@ -136,6 +136,14 @@ enum Phase {
     AtRoute,
 }
 
+/// What a conversation has kept after so many tokens (`Engine::mark`).
+pub struct Mark {
+    pub at: usize,
+    st: Vec<u8>,
+    hist: Vec<u8>,
+    pn: Vec<u8>,
+}
+
 pub(crate) fn su(u: &[u32], f: &[f32]) -> S {
     let mut s = S::default();
     s.u[..u.len()].copy_from_slice(u);
@@ -250,6 +258,30 @@ impl<'a> Engine<'a> {
         self.pooled.iter_mut().for_each(|p| p.clear());
         self.gpu_pooled.iter_mut().for_each(|p| *p = 0);
         self.masked_tokens = 0;
+    }
+
+    /// What the conversation has kept after its first `at` tokens, copied out (state layers, their convolution's
+    /// history, the n-gram block's ring), so that a request that goes on from those tokens can be read from there
+    /// (`back_to`). Keys, values and the indexer's keys are kept by place and need no copy. 118 MB.
+    pub fn mark(&self) -> Mark {
+        let bytes = |b: &Buffer| {
+            // SAFETY: the buffer is that long, and the graphics processor is not at work
+            unsafe { std::slice::from_raw_parts(b.contents() as *const u8, b.length() as usize) }.to_vec()
+        };
+        Mark { at: self.toks.len(), st: bytes(&self.st), hist: bytes(&self.hist), pn: bytes(&self.pn) }
+    }
+
+    /// The conversation as it was when `m` was made: what came after it forgotten.
+    pub fn back_to(&mut self, m: &Mark) {
+        for (b, from) in [(&self.st, &m.st), (&self.hist, &m.hist), (&self.pn, &m.pn)] {
+            assert!(b.length() as usize == from.len());
+            // SAFETY: as above
+            unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), b.contents() as *mut u8, from.len()) };
+        }
+        self.toks.truncate(m.at);
+        let ratio = self.sh.ratios.iter().copied().find(|r| *r > 0).unwrap_or(1).max(1) as usize;
+        self.pooled.iter_mut().for_each(|p| p.truncate(m.at / ratio));
+        self.gpu_pooled.iter_mut().for_each(|p| *p = (*p).min(m.at / ratio));
     }
 
     /// The cosines and sines a token at `pos` turns a head by (whole.rs's `rope`).

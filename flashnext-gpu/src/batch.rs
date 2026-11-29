@@ -551,8 +551,9 @@ impl<'a> Engine<'a> {
         self.rows(cap);
         let cap = self.bt.as_ref().unwrap().cap.min(cap);
         let (ra, xa, inja) = (self.g.bytes(n * RW * 4), self.g.bytes(n * N * 4), self.g.bytes(n * HC * 4));
-        if self.scan {
-            // (a stretch's scores: for every token and head a number for every cell there may be by the stretch's end)
+        if !self.scan {
+            // (a stretch's scores: for every token and head a number for every cell there may be by the stretch's
+            // end — the way without the fused kernels only: every stretch goes by lists of cells with them)
             let want = cap * self.sh.heads * (pos0 + n).next_multiple_of(64) * 4;
             let b = self.bt.as_mut().unwrap();
             if b.scb.as_ref().map_or(true, |s| (s.length() as usize) < want) {

@@ -1,5 +1,5 @@
 [workspace]
-members = ["kernel", "infer", "cli", "gpu"]
+members = ["kernel", "infer", "cli", "gpu", "flashnext", "flashnext-gpu"]
 resolver = "2"
 
 [profile.release]

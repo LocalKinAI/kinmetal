@@ -30,29 +30,36 @@ fn context() -> usize {
 
 /// tokens of a question read between two steps of the conversations being written
 const CHUNK: usize = 256;
-const NAME: &str = "ornith-1.5:35b";
+/// The model's name in the answers: ornith's, or what the program serves instead (`set_name`).
+static NAME_SET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+fn name() -> &'static str {
+    NAME_SET.get().map_or("ornith-1.5:35b", |s| s.as_str())
+}
+pub(crate) fn set_name(n: &str) {
+    let _ = NAME_SET.set(n.to_string());
+}
 
 /// A request, as the thread that holds its connection hands it to the one that holds the engine.
-struct Job {
-    prompt: String,
+pub(crate) struct Job {
+    pub(crate) prompt: String,
     /// the conversation in parts, when it has pictures: tokens and pictures, in order (the prompt is not read then)
-    parts: Vec<Part>,
-    most: usize,
-    temperature: f32,
-    top_p: f32,
-    seed: Option<u64>,
-    out: Sender<Event>,
+    pub(crate) parts: Vec<Part>,
+    pub(crate) most: usize,
+    pub(crate) temperature: f32,
+    pub(crate) top_p: f32,
+    pub(crate) seed: Option<u64>,
+    pub(crate) out: Sender<Event>,
     /// set by the connection's thread when its client has gone
-    gone: Arc<AtomicBool>,
+    pub(crate) gone: Arc<AtomicBool>,
     /// the client chooses every token of the reply itself (kinfer, with its own sampler and grammar): it is
     /// sent what may follow, and says what does (`Asked::Next`)
-    choose: bool,
+    pub(crate) choose: bool,
     /// and of what may follow it is sent the likeliest `top` tokens (0: all of the vocabulary)
-    top: usize,
+    pub(crate) top: usize,
 }
 
 /// What a connection asks of the engine's thread.
-enum Asked {
+pub(crate) enum Asked {
     Job(Job),
     /// the token a client that chooses has chosen to follow the last, for the conversation on `seat`
     Next { seat: usize, token: u32, out: Sender<Event> },
@@ -63,7 +70,7 @@ enum Asked {
 }
 
 /// A part of a conversation that has pictures.
-enum Part {
+pub(crate) enum Part {
     Tokens(Vec<u32>),
     /// a picture as its reader gave it: a vector a cell, row after row of `across` cells; `key` tells one
     /// picture from another (a conversation that begins with the same pictures is read from there on)
@@ -74,7 +81,7 @@ enum Part {
 const PICTURE: u32 = 0x8000_0000;
 
 /// What comes back.
-enum Event {
+pub(crate) enum Event {
     /// whole characters of the reply, as they are written
     Piece(Vec<u8>),
     /// to a client that chooses: what may follow (a number for every token of the vocabulary, or with `ids`
@@ -228,7 +235,7 @@ struct Engine<'a> {
     wants: Option<(usize, usize)>,
 }
 
-fn now() -> String {
+pub(crate) fn now() -> String {
     api::when(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0))
 }
 
@@ -875,17 +882,17 @@ fn row(s: &mut TcpStream, back: Result<Event, mpsc::RecvError>) {
 }
 
 /// A connection: its request read, handed to the engine's thread, and the reply written as it comes back.
-fn answer(jobs: Sender<Asked>, bytes: u64, s: &mut TcpStream) {
+pub(crate) fn answer(jobs: Sender<Asked>, bytes: u64, s: &mut TcpStream) {
     let Some((method, path, body)) = request(s) else { return };
     let json = "application/json";
     let plain = |s: &mut TcpStream, status: &str, kind: &str, body: String| {
         let _ = s.write_all(format!("{}{}", head(status, kind, Some(body.len())), body).as_bytes());
     };
     match (method.as_str(), path.as_str()) {
-        ("GET", "/") | ("HEAD", "/") => plain(s, "200 OK", "text/plain; charset=utf-8", format!("kinmetal is running: {} ({} MiB of weights on the graphics processor)\n", NAME, bytes >> 20)),
+        ("GET", "/") | ("HEAD", "/") => plain(s, "200 OK", "text/plain; charset=utf-8", format!("kinmetal is running: {} ({} MiB of weights on the graphics processor)\n", name(), bytes >> 20)),
         ("GET", "/api/version") => plain(s, "200 OK", json, format!("{{\"version\":\"{}-kinmetal\"}}\n", env!("CARGO_PKG_VERSION"))),
-        ("GET", "/api/tags") => plain(s, "200 OK", json, api::tags(NAME, bytes, &now())),
-        ("GET", "/v1/models") => plain(s, "200 OK", json, api::models(NAME)),
+        ("GET", "/api/tags") => plain(s, "200 OK", json, api::tags(name(), bytes, &now())),
+        ("GET", "/v1/models") => plain(s, "200 OK", json, api::models(name())),
         ("POST", "/api/chat") | ("POST", "/api/generate") | ("POST", "/v1/chat/completions") => {
             // no line of our own is put before a conversation that begins without one: the family's template has none
             let mut ask = match api::ask(&path, &body, "") {
@@ -937,7 +944,7 @@ fn answer(jobs: Sender<Asked>, bytes: u64, s: &mut TcpStream) {
                             begun = true;
                             sent.extend_from_slice(head("200 OK", ask.content_type(), None).as_bytes());
                         }
-                        sent.extend_from_slice(&chunk(&ask.piece(NAME, &when, std::str::from_utf8(&piece).unwrap_or(""))));
+                        sent.extend_from_slice(&chunk(&ask.piece(name(), &when, std::str::from_utf8(&piece).unwrap_or(""))));
                         if s.write_all(&sent).and_then(|_| s.flush()).is_err() {
                             // the client has gone: the engine is told, and stops writing for it
                             gone.store(true, Ordering::Relaxed);
@@ -967,10 +974,10 @@ fn answer(jobs: Sender<Asked>, bytes: u64, s: &mut TcpStream) {
                         let body = if openai {
                             format!(
                                 "{{\"id\":\"chatcmpl-kinmetal\",\"object\":\"chat.completion\",\"created\":0,\"model\":{},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{said},\"tool_calls\":{list}}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n",
-                                quoted(NAME), cost.asked, cost.written, cost.asked + cost.written
+                                quoted(name()), cost.asked, cost.written, cost.asked + cost.written
                             )
                         } else {
-                            format!("{{\"model\":{},\"created_at\":{},\"message\":{{\"role\":\"assistant\",\"content\":{said},\"tool_calls\":{list}}},{}}}\n", quoted(NAME), quoted(&when), api::Ask::numbers(&cost))
+                            format!("{{\"model\":{},\"created_at\":{},\"message\":{{\"role\":\"assistant\",\"content\":{said},\"tool_calls\":{list}}},{}}}\n", quoted(name()), quoted(&when), api::Ask::numbers(&cost))
                         };
                         return plain(s, "200 OK", json, body);
                     }
@@ -978,10 +985,10 @@ fn answer(jobs: Sender<Asked>, bytes: u64, s: &mut TcpStream) {
                     let piece = if openai {
                         format!(
                             "data: {{\"id\":\"chatcmpl-kinmetal\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":{said},\"tool_calls\":{list}}},\"finish_reason\":null}}]}}\n\ndata: {{\"id\":\"chatcmpl-kinmetal\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n",
-                            quoted(NAME), quoted(NAME)
+                            quoted(name()), quoted(name())
                         )
                     } else {
-                        format!("{{\"model\":{},\"created_at\":{},\"message\":{{\"role\":\"assistant\",\"content\":{said},\"tool_calls\":{list}}},\"done\":false}}\n{}", quoted(NAME), quoted(&when), ask.last(NAME, &when, &cost))
+                        format!("{{\"model\":{},\"created_at\":{},\"message\":{{\"role\":\"assistant\",\"content\":{said},\"tool_calls\":{list}}},\"done\":false}}\n{}", quoted(name()), quoted(&when), ask.last(name(), &when, &cost))
                     };
                     let _ = s.write_all(&chunk(&piece));
                     let _ = s.write_all(b"0\r\n\r\n");
@@ -991,12 +998,12 @@ fn answer(jobs: Sender<Asked>, bytes: u64, s: &mut TcpStream) {
                         let _ = s.write_all(head("200 OK", ask.content_type(), None).as_bytes());
                     }
                     if hold && !content.is_empty() {
-                        let _ = s.write_all(&chunk(&ask.piece(NAME, &when, &content)));
+                        let _ = s.write_all(&chunk(&ask.piece(name(), &when, &content)));
                     }
-                    let _ = s.write_all(&chunk(&ask.last(NAME, &when, &cost)));
+                    let _ = s.write_all(&chunk(&ask.last(name(), &when, &cost)));
                     let _ = s.write_all(b"0\r\n\r\n");
                 }
-                Ok(cost) => plain(s, "200 OK", json, ask.whole(NAME, &when, &content, &cost)),
+                Ok(cost) => plain(s, "200 OK", json, ask.whole(name(), &when, &content, &cost)),
             }
         }
         // A client that chooses every token itself (kinfer, with its own sampler and grammar): "open" reads the
@@ -1113,7 +1120,7 @@ pub fn serve(path: &str, port: u16) {
         (true, false) => "questions read with 32-bit matrix products",
         _ => "questions read the older way",
     };
-    eprintln!("kinmetal: {} ready after {:.1} s, {:.1} GiB of weights on the graphics processor, {} conversations at once, {}; listening on 127.0.0.1:{}", NAME, t.elapsed().as_secs_f64(), bytes as f64 / 1073741824.0, seats, reads, port);
+    eprintln!("kinmetal: {} ready after {:.1} s, {:.1} GiB of weights on the graphics processor, {} conversations at once, {}; listening on 127.0.0.1:{}", name(), t.elapsed().as_secs_f64(), bytes as f64 / 1073741824.0, seats, reads, port);
     let (jobs, asked) = mpsc::channel::<Asked>();
     std::thread::spawn(move || {
         for stream in listener.incoming() {

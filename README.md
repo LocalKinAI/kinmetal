@@ -1,9 +1,13 @@
 # kinMetal
 
 An inference engine of our own for Apple's graphics processors, written in Rust on Metal for one
-family of model at a time. Today that family is `qwen35moe` (ornith-1.5:35b). Because it is written
-for one family, it is faster there than an engine for every model: a reply is written about half
-again as fast as through llama.cpp on the same machine.
+family of model at a time. Two families today, each an engine of its own in the one program
+`kinmetal`, chosen by the model in the file: `qwen35moe` (ornith-1.5:35b), and `qwen4exp`
+(Qwen3.8-Flash-Next, 84 GB, its experts read from the SSD). Because it is written for one family, it
+is faster there than an engine for every model: ornith's replies are written about half again as fast
+as through llama.cpp on the same machine; Flash-Next's a quarter to a third faster on a 48 GB MacBook
+Pro, where llama.cpp has to keep its experts in host memory (on a 96 GB Mac Studio, where llama.cpp
+holds it all on the GPU, llama.cpp is the faster: kinfer keeps it there).
 
 It is the engine behind [kinfer](https://github.com/LocalKinAI/kinfer) for the models it knows:
 kinfer starts `kinmetal` for a model, hands it conversations already written out as the model reads
@@ -11,6 +15,19 @@ them, and gives back what it writes. Turns, thinking and functions stay kinfer's
 
 **State: private, early.** One family, two machines measured (an M3 Ultra and an M5 Max), no
 releases, no license yet.
+
+## Flash-Next (`flashnext/`, `flashnext-gpu/`, `gpu/src/serve_fn.rs`)
+
+- `flashnext/`: the file read, all 13 kinds of weight decoded bit for bit as llama.cpp decodes them,
+  and a CPU reference of the whole model checked stage by stage against llama.cpp (`fnref`).
+- `flashnext-gpu/`: the engine. Dense weights on the GPU; the 50 GB of routed experts in an arena of
+  slots (24 GB on the 48 GB laptop, half the machine's memory at most) read with `pread` past the
+  cache as tokens ask for them. A token is written in a few command buffers, the router on the GPU
+  with a slot map; a prompt is read a block at a time with Metal 4 matrix products (16-bit on an
+  M5's own units), its experts read ahead while the GPU works. `fngpu check | chain | write |
+  readcheck` are its tests.
+- Served as ornith is (the same addresses and held replies), one conversation at a time, two places
+  kept to go back to (after the system's turn, where the model's last turn begins). No pictures.
 
 ## What it does
 

@@ -171,6 +171,31 @@ impl<'a> Gguf<'a> {
         Ok(Gguf { kv, tensors, len })
     }
 
+    /// The file's keys and values only, no tensor looked at (whatever their kinds): what a file is, its
+    /// vocabulary. `parse` is the file as this crate's engine reads it.
+    pub fn parse_keys(b: &'a [u8]) -> R<Gguf<'a>> {
+        let mut r = Rd { b, at: 0 };
+        if r.take(4)? != b"GGUF" {
+            return Err("gguf: not a GGUF file");
+        }
+        let version = r.u32()?;
+        if !(2..=3).contains(&version) {
+            return Err("gguf: a version this build does not read");
+        }
+        let _ = r.u64()?;
+        let n_kv = r.u64()? as usize;
+        if n_kv > 1 << 20 {
+            return Err("gguf: counts beyond reason");
+        }
+        let mut kv = Vec::with_capacity(n_kv);
+        for _ in 0..n_kv {
+            let k = r.str()?;
+            let ty = r.u32()?;
+            kv.push((k, r.value(ty)?));
+        }
+        Ok(Gguf { kv, tensors: Vec::new(), len: r.at })
+    }
+
     pub fn get(&self, key: &str) -> Option<Value<'a>> {
         self.kv.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
     }
