@@ -14,8 +14,10 @@ It is the engine behind [kinfer](https://github.com/LocalKinAI/kinfer) for the m
 kinfer starts `kinmetal` for a model, hands it conversations already written out as the model reads
 them, and gives back what it writes. Turns, thinking and functions stay kinfer's own.
 
-**State: private, early.** One family, two machines measured (an M3 Ultra and an M5 Max), no
-releases, no license yet.
+**State: early.** Two families, two machines measured (an M3 Ultra and an M5 Max). Apache 2.0
+(`LICENSE`; credits in `THIRD_PARTY.md`). kinfer v0.11.0 and later carry it beside kinfer and use it
+for the models it knows unless `KINFER_METAL=0`; where it cannot run a model (too little room on the
+GPU, a file it cannot read, an engine that ended) kinfer reads the model with llama.cpp as before.
 
 ## Flash-Next (`flashnext/`, `flashnext-gpu/`, `gpu/src/serve_fn.rs`)
 
@@ -91,8 +93,8 @@ cargo build --release -p kinfer-gpu    # the program is target/release/kinmetal
 target/release/kinmetal MODEL.gguf serve 11598
 ```
 
-Inside kinfer (its `kinmetal` branch, not merged yet): `KINFER_METAL=1`, and the program where
-`KINFER_METAL_BIN` says, beside kinfer, or in `~/.kinfer/bin`.
+Inside kinfer (v0.11.0 and later): on unless `KINFER_METAL=0`, the program where `KINFER_METAL_BIN`
+says, beside kinfer (where kinfer's releases put it), or in `~/.kinfer/bin`.
 
 Other commands, for checking: `ornith <message> [n]` writes a reply, `ocheck <message>` compares the
 graphics processor with the slow working-out on the processor after every layer, `oprof` says where
@@ -113,5 +115,5 @@ a token's time goes.
 
 ## Not done
 
-Other families; the head's guesses for a conversation with pictures; sound; packaging with kinfer's
-releases.
+Other families; the head's guesses for a conversation with pictures; sound; Macs other than the two
+measured (an M1, M2 or M4 has not run it).

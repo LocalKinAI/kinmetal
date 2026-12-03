@@ -41,9 +41,9 @@ the first time, and starts the worker there in the background, where it lasts
 until that Mac restarts:
 
 ```bash
-kinfer worker -on jackysub          # the Mac at the other end of the cable, as user jackysub
-kinfer worker -on jackysub -stop    # and stop it
-kinfer worker -on jackysub@studio.local   # or any Mac ssh reaches
+kinfer worker -on studio          # the Mac at the other end of the cable, as user studio
+kinfer worker -on studio -stop    # and stop it
+kinfer worker -on you@studio.local   # or any Mac ssh reaches
 ```
 
 It needs Remote Login on that Mac, and kinfer there of the same release; ssh
