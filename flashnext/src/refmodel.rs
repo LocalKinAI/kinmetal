@@ -28,6 +28,8 @@ pub struct Cfg {
     pub ple_mult: Vec<i64>,
     pub ple_sizes: Vec<i64>,
     pub ple_offsets: Vec<i64>,
+    /// the token a picture's cell stands as in the n-gram table (llama.cpp's ple.image_token_id; else the end's)
+    pub ple_image: i64,
 }
 
 impl Cfg {
@@ -55,8 +57,14 @@ impl Cfg {
             ple_mult: a("ple.layer_multipliers"),
             ple_sizes: sizes,
             ple_offsets: a("ple.head_offsets"),
+            ple_image: m.uint("qwen4exp.ple.image_token_id").map_or(u("ple.eos_token_id") as i64, |v| v as i64),
         }
     }
+}
+
+/// The blocks a token goes through: the file's, but for the drafting blocks after them (Qwen4's one MTP block).
+pub fn n_layer(m: &Model) -> usize {
+    (m.uint("qwen4exp.block_count").expect("the model's layers") - m.uint("qwen4exp.nextn_predict_layers").unwrap_or(0)) as usize
 }
 
 /// A whole tensor as numbers.

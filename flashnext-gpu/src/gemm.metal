@@ -120,6 +120,48 @@ static inline void w16(uint kind, const device uchar *W, ulong row, uint k, thre
             }
             return;
         }
+        case 16: {
+            ulong blk = row + (k / 256) * 66;
+            uint ib = (k & 255u) / 32, l0 = (k & 16u) ? 2u : 0u;
+            uint a0 = rd32(W, blk + 2 + 8 * ib), a1 = rd32(W, blk + 6 + 8 * ib);
+            float s = half_at(W, blk) * (0.5f + float(a1 >> 28)) * 0.25f;
+            for (uint j = 0; j < 2; j++) {
+                uint l = l0 + j, at = (a0 >> (8 * l)) & 255u, s7 = (a1 >> (7 * l)) & 127u;
+                uint sg = s7 | ((popcount(s7) & 1u) << 7);
+                w[2 * j] = s * float4(as_type<uchar4>(G2XXS[2 * at])) * sgn4(sg);
+                w[2 * j + 1] = s * float4(as_type<uchar4>(G2XXS[2 * at + 1])) * sgn4(sg >> 4);
+            }
+            return;
+        }
+        case 17: {
+            ulong blk = row + (k / 256) * 74;
+            uint ib = (k & 255u) / 32, l0 = (k & 16u) ? 2u : 0u;
+            const device ushort *qs = (const device ushort *)(W + blk + 2 + 8 * ib);
+            uint scb = W[blk + 66 + ib];
+            float s = half_at(W, blk) * 0.25f * (0.5f + float(l0 ? (scb >> 4) : (scb & 0xFu)));
+            for (uint j = 0; j < 2; j++) {
+                uint q = qs[l0 + j], at = q & 511u, s7 = q >> 9;
+                uint sg = s7 | ((popcount(s7) & 1u) << 7);
+                w[2 * j] = s * float4(as_type<uchar4>(G2XS[2 * at])) * sgn4(sg);
+                w[2 * j + 1] = s * float4(as_type<uchar4>(G2XS[2 * at + 1])) * sgn4(sg >> 4);
+            }
+            return;
+        }
+        case 29: {
+            ulong blk = row + (k / 256) * 56;
+            uint ib = (k & 255u) / 32, l0 = (k & 16u) ? 2u : 0u;
+            uint h = W[blk + 32 + 2 * ib + (l0 ? 1u : 0u)];
+            uint sc = uint(*(const device ushort *)(W + blk + 48 + 2 * (ib / 2))) >> (6 * (ib & 1u) + (l0 ? 3u : 0u));
+            float s = iq1m_d(W, blk) * float(2 * (sc & 7u) + 1);
+            const device uchar *qs = W + blk + 4 * ib + l0;
+            for (uint j = 0; j < 2; j++) {
+                uint at = uint(qs[j]) | ((h << (j == 0 ? 8u : 4u)) & 0x700u);
+                float dl = (h & (j == 0 ? 0x08u : 0x80u)) ? -0.125f : 0.125f;
+                w[2 * j] = s * (float4(as_type<char4>(G1S[2 * at])) + dl);
+                w[2 * j + 1] = s * (float4(as_type<char4>(G1S[2 * at + 1])) + dl);
+            }
+            return;
+        }
         case 42: {
             ulong blk = row + ulong(k / 64) * 18;
             float s = half_at(W, blk);

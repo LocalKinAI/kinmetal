@@ -1,7 +1,7 @@
 //! Every kind of weight Flash-Next's files hold, as numbers: the rules of llama.cpp's `dequantize_row_*`
 //! (ggml/src/ggml-quants.c, b11998), with the arithmetic in the same order, so that a tensor decoded here is,
 //! bit for bit, the tensor that library decodes (checked over the whole file: tools/ggml_hash.c).
-use crate::grids::{IQ2S_GRID, IQ3S_GRID, IQ3XXS_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS, KVALUES_IQ4NL};
+use crate::grids::{IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS, KVALUES_IQ4NL};
 
 /// A half-precision number as a float (exact).
 #[inline]
@@ -225,6 +225,66 @@ pub fn decode(kind: u32, src: &[u8], out: &mut [f32]) {
                     for j in 0..16 {
                         y[32 * ib + j] = dl * KVALUES_IQ4NL[(qs[16 * ib + j] & 0xf) as usize] as f32;
                         y[32 * ib + j + 16] = dl * KVALUES_IQ4NL[(qs[16 * ib + j] >> 4) as usize] as f32;
+                    }
+                }
+            }
+        }
+        16 => {
+            // IQ2_XXS: d, then for each 32 weights two words: four places in a table of 256 eights, and 4 x 7 bits
+            // of signs with 4 of scale
+            for (b, y) in src.chunks_exact(66).zip(out.chunks_exact_mut(256)) {
+                let d = h(b, 0);
+                for ib in 0..8 {
+                    let w = |i: usize| u32::from_le_bytes([b[2 + 8 * ib + 4 * i], b[3 + 8 * ib + 4 * i], b[4 + 8 * ib + 4 * i], b[5 + 8 * ib + 4 * i]]);
+                    let (a0, a1) = (w(0), w(1));
+                    let db = d * (0.5 + (a1 >> 28) as f32) * 0.25;
+                    for l in 0..4 {
+                        let grid = IQ2XXS_GRID[((a0 >> (8 * l)) & 255) as usize].to_le_bytes();
+                        let sg = KSIGNS_IQ2XS[((a1 >> (7 * l)) & 127) as usize];
+                        for j in 0..8 {
+                            y[32 * ib + 8 * l + j] = db * grid[j] as f32 * sign(sg, j);
+                        }
+                    }
+                }
+            }
+        }
+        17 => {
+            // IQ2_XS: d, 32 halves (9 bits of place in a table of 512 eights, 7 of signs), 8 bytes of scales
+            for (b, y) in src.chunks_exact(74).zip(out.chunks_exact_mut(256)) {
+                let d = h(b, 0);
+                for ib in 0..8 {
+                    let sc = b[66 + ib];
+                    let db = [d * (0.5 + (sc & 0xf) as f32) * 0.25, d * (0.5 + (sc >> 4) as f32) * 0.25];
+                    for l in 0..4 {
+                        let q = u16::from_le_bytes([b[2 + 8 * ib + 2 * l], b[3 + 8 * ib + 2 * l]]) as usize;
+                        let grid = IQ2XS_GRID[q & 511].to_le_bytes();
+                        let sg = KSIGNS_IQ2XS[q >> 9];
+                        for j in 0..8 {
+                            y[32 * ib + 8 * l + j] = db[l / 2] * grid[j] as f32 * sign(sg, j);
+                        }
+                    }
+                }
+            }
+        }
+        29 => {
+            // IQ1_M: 32 bytes of places' low bits, 16 of their high bits and shifts, 8 of scales whose top
+            // nibbles make up d; the table's eights are -1, 0, +1, each moved by an eighth
+            for (b, y) in src.chunks_exact(56).zip(out.chunks_exact_mut(256)) {
+                let (qs, qh) = (&b[0..32], &b[32..48]);
+                let sc: Vec<u16> = (0..4).map(|i| u16::from_le_bytes([b[48 + 2 * i], b[49 + 2 * i]])).collect();
+                let bits = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
+                let d = half(bits);
+                for ib in 0..8 {
+                    let s = sc[ib / 2] as u32 >> (6 * (ib % 2));
+                    let dl = [d * (2 * (s & 7) + 1) as f32, d * (2 * ((s >> 3) & 7) + 1) as f32];
+                    let (h0, h1) = (qh[2 * ib] as usize, qh[2 * ib + 1] as usize);
+                    let idx = [qs[4 * ib] as usize | ((h0 << 8) & 0x700), qs[4 * ib + 1] as usize | ((h0 << 4) & 0x700), qs[4 * ib + 2] as usize | ((h1 << 8) & 0x700), qs[4 * ib + 3] as usize | ((h1 << 4) & 0x700)];
+                    let delta = [h0 & 0x08, h0 & 0x80, h1 & 0x08, h1 & 0x80].map(|f| if f != 0 { -0.125f32 } else { 0.125 });
+                    for l in 0..4 {
+                        let grid = IQ1S_GRID[idx[l]].to_le_bytes();
+                        for j in 0..8 {
+                            y[32 * ib + 8 * l + j] = dl[l / 2] * (grid[j] as i8 as f32 + delta[l]);
+                        }
                     }
                 }
             }

@@ -368,7 +368,17 @@ pub fn write(m: &Model, dir: &str, want: usize) {
             e.token(*tok, i == n - 1);
         }
         let (prompt_s, prompt_ssd, prompt_read) = (tp.elapsed().as_secs_f64(), e.arena.read_s - r0, e.read_experts - x0);
+        // (FN_LOGHASH=path: every logits row's bits hashed, one a line, into path.<pass>: to tell two builds apart to the bit)
+        let mut hashes: Vec<String> = Vec::new();
         for _ in 0..want {
+            if std::env::var("FN_LOGHASH").is_ok() {
+                let row = crate::engine::get(&e.logits, 0, e.n_vocab);
+                let mut h: u64 = 0xcbf29ce484222325;
+                for v in &row {
+                    h = (h ^ v.to_bits() as u64).wrapping_mul(0x100000001b3);
+                }
+                hashes.push(format!("{h:016x}"));
+            }
             let next = e.likeliest() as i64;
             out.push(next);
             let (t, g0, s0, x0, b0, o0) = (std::time::Instant::now(), e.gpu_s, e.arena.read_s, e.read_experts, e.buffers, e.g.orders.get());
@@ -379,6 +389,9 @@ pub fn write(m: &Model, dir: &str, want: usize) {
                 println!("the machine's compressor took in {} pages since the start: stopped here", cnow - c0);
                 return;
             }
+        }
+        if let Ok(path) = std::env::var("FN_LOGHASH") {
+            let _ = std::fs::write(format!("{path}.{}", if ours_first.is_empty() { 1 } else { 2 }), hashes.join("\n"));
         }
         let tail = &laps[laps.len() - 200.min(laps.len())..];
         let mean = |f: &dyn Fn(&Lap) -> f64| tail.iter().map(f).sum::<f64>() / tail.len() as f64;
@@ -400,9 +413,141 @@ pub fn write(m: &Model, dir: &str, want: usize) {
         } else {
             println!("    the same tokens as the first time: {}", if out == ours_first { "all" } else { "NOT all" });
         }
+        if std::env::var("FN_PROFS").is_ok() {
+            for (k, n, v) in e.prof_steps() {
+                println!("    {:<36} x{:<4} {:>7.3} ms  {:>6.1} us an order", k, n, v, if n > 0 { v * 1e3 / n as f64 } else { 0.0 });
+            }
+            return;
+        }
+        if std::env::var("FN_PROF1").is_ok() {
+            for (k, v) in e.prof_1() {
+                println!("    {:<24} {:>7.3}", k, v);
+            }
+            return;
+        }
         if std::env::var("FN_QUICK").is_ok() {
             return;
         }
+    }
+    if let Some(nw) = std::env::var("FN_DRAFT").ok().and_then(|v| v.parse::<usize>().ok()) {
+        // (a reply of `nw` tokens written greedily with the drafting block's guesses, two tokens a pass where it
+        // guessed right; then the same reply token after token from the same place: the same tokens, and the time)
+        assert!(e.can_draft(), "this engine does not draft (a file with the drafting block, FN_MTP not 0, every expert in the arena)");
+        let mark = e.mark();
+        let start = e.likeliest() as i64;
+        let nv = e.n_vocab;
+        if std::env::var("FN_BISECT").is_ok() {
+            e.bisect_k(start, start + 1);
+            return;
+        }
+        let arg = |l: &[f32]| (0..l.len()).fold(0, |b, i| if l[i] > l[b] { i } else { b }) as i64;
+        // (each token's logits, bit for bit, as a hash: sampling with a temperature needs them the same, not only
+        // their likeliest)
+        let bits = |l: &[f32]| l.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, v| (h ^ v.to_bits() as u64).wrapping_mul(0x100_0000_01b3));
+        let (mut hd, mut hp) = (Vec::new(), Vec::new());
+        let (t0, g0) = (std::time::Instant::now(), e.gpu_s);
+        let (mut out, mut next, mut passes, mut kept, mut tg, mut tv) = (Vec::new(), start, 0usize, 0usize, 0.0f64, 0.0f64);
+        let miss = std::env::var("FN_DRAFT_MISS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        let mut tk = 0.0f64;
+        loop {
+            out.push(next);
+            if out.len() >= nw {
+                break;
+            }
+            let t1 = std::time::Instant::now();
+            let mut d = e.guess(next);
+            // (FN_DRAFT_MISS=k: every k-th guess made wrong, to time and check the passes whose guess is taken back)
+            if miss > 0 && passes % miss == miss - 1 {
+                d = (d + 1) % nv as i64;
+            }
+            let t2 = std::time::Instant::now();
+            e.verify(next, d);
+            tg += (t2 - t1).as_secs_f64();
+            tv += t2.elapsed().as_secs_f64();
+            passes += 1;
+            let l0 = get(&e.logits, 0, nv);
+            hd.push(bits(&l0));
+            let y1 = arg(&l0);
+            let t3 = std::time::Instant::now();
+            if y1 == d {
+                e.keep(true);
+                kept += 1;
+                out.push(d);
+                if out.len() >= nw {
+                    break;
+                }
+                let l1 = get(&e.logits, nv, nv);
+                hd.push(bits(&l1));
+                next = arg(&l1);
+            } else {
+                e.keep(false);
+                next = y1;
+            }
+            tk += t3.elapsed().as_secs_f64();
+        }
+        let (draft_s, draft_g) = (t0.elapsed().as_secs_f64(), e.gpu_s - g0);
+        e.back_to(&mark);
+        let (t0, g0) = (std::time::Instant::now(), e.gpu_s);
+        let (mut plain, mut next) = (Vec::new(), start);
+        loop {
+            plain.push(next);
+            if plain.len() >= nw {
+                break;
+            }
+            e.token(next, true);
+            hp.push(bits(&get(&e.logits, 0, nv)));
+            next = e.likeliest() as i64;
+        }
+        let (plain_s, plain_g) = (t0.elapsed().as_secs_f64(), e.gpu_s - g0);
+        let same = out.iter().zip(&plain).take_while(|(a, b)| a == b).count();
+        let n = hd.len().min(hp.len());
+        println!("  the logits bit for bit: {} of {} the same", hd.iter().zip(&hp).filter(|(a, b)| a == b).count(), n);
+        let text: Vec<u8> = plain.iter().flat_map(|t| vocab.get(*t as usize).cloned().unwrap_or_default()).collect();
+        println!("  drafting: {} tokens in {:.2} s = {:.1} tok/s ({:.1} s on the graphics processor), {} passes, the guess kept {} times ({:.0} in 100); a guess {:.2} ms, a pass of two {:.2} ms, the logits read and kept or taken back {:.2} ms",
+            out.len(), draft_s, out.len() as f64 / draft_s, draft_g, passes, kept, kept as f64 * 100.0 / passes.max(1) as f64, tg * 1e3 / passes.max(1) as f64, tv * 1e3 / passes.max(1) as f64, tk * 1e3 / passes.max(1) as f64);
+        println!("  token after token (the drafting block following): {} tokens in {:.2} s = {:.1} tok/s ({:.1} s on the graphics processor)", plain.len(), plain_s, plain.len() as f64 / plain_s, plain_g);
+        println!("  the same tokens: {}", if same == plain.len() && out.len() == plain.len() { "all".to_string() } else { format!("NOT all: the first {same}") });
+        println!("  it wrote: {}", String::from_utf8_lossy(&text).chars().take(300).collect::<String>().replace('\n', " "));
+        if std::env::var("FN_PROFK").is_ok() {
+            let (a, b) = (e.prof_k(1), e.prof_k(2));
+            println!("  a pass's steps by kind, all blocks' in one command buffer, ms: one token / two");
+            for (x, y) in a.iter().zip(&b) {
+                println!("    {:<24} {:>7.2} {:>7.2}", x.0, x.1, y.1);
+            }
+        }
+        return;
+    }
+    if let Some(k) = std::env::var("FN_PAIR").ok().and_then(|v| v.parse::<usize>().ok()) {
+        // (what reading `k` tokens together costs, as a check of drafts would: wall and graphics processor ms a call,
+        // beside a token at a time)
+        let mut next = e.likeliest() as i64;
+        let (mut one, mut onegpu) = (Vec::new(), Vec::new());
+        for _ in 0..40 {
+            let (t, g0) = (std::time::Instant::now(), e.gpu_s);
+            e.token(next, true);
+            one.push(t.elapsed().as_secs_f64() * 1e3);
+            onegpu.push((e.gpu_s - g0) * 1e3);
+            next = e.likeliest() as i64;
+        }
+        let (mut many, mut manygpu) = (Vec::new(), Vec::new());
+        for _ in 0..40 {
+            let toks: Vec<i64> = (0..k).map(|i| next + i as i64).collect();
+            let (t, g0) = (std::time::Instant::now(), e.gpu_s);
+            e.read(&toks, 2048, true);
+            many.push(t.elapsed().as_secs_f64() * 1e3);
+            manygpu.push((e.gpu_s - g0) * 1e3);
+            next = e.likeliest() as i64;
+        }
+        let mid = |v: &mut Vec<f64>| { v.sort_by(|a, b| a.partial_cmp(b).unwrap()); v[v.len() / 2] };
+        println!("  a token alone: {:.2} ms ({:.2} on the graphics processor); {k} together: {:.2} ms ({:.2}); the conversation now {} tokens",
+            mid(&mut one), mid(&mut onegpu), mid(&mut many), mid(&mut manygpu), e.toks.len());
+        let toks: Vec<i64> = (0..k).map(|i| next + i as i64).collect();
+        let by = e.prof_few(&toks);
+        println!("  {k} together, each kind of step in command buffers of its own, ms:");
+        for (what, ms) in &by {
+            println!("    {what:<40} {ms:>7.2}");
+        }
+        return;
     }
     if std::env::var("FN_PROF").map_or(false, |v| v == "2") {
         // every block's steps of one kind in ONE command buffer, run 12 times back to back: what the kind costs a

@@ -27,6 +27,9 @@ pub struct Tokenizer<'a> {
     /// tokens found in text as they are written (<|im_start|> ...), the longest first
     special: Vec<u32>,
     pre: Pre,
+    /// a word that is a token whole is taken as that token, its pairs never joined (llama.cpp's ignore_merges:
+    /// Qwen4's "qwen4")
+    whole_words: bool,
     enc: [char; 256],
     dec: BTreeMap<char, u8>,
     pub bos: Option<u32>,
@@ -175,7 +178,7 @@ impl<'a> Tokenizer<'a> {
         let pre = match g.str("tokenizer.ggml.pre") {
             Some("smollm") => Pre::Smollm,
             Some("qwen2") => Pre::Qwen2,
-            Some("qwen35") => Pre::Qwen35,
+            Some("qwen35") | Some("qwen4") => Pre::Qwen35,
             Some("gpt-2") | Some("default") | None => Pre::Gpt2,
             _ => return Err("tokenizer: this family's way of splitting text is not in this build"),
         };
@@ -220,6 +223,7 @@ impl<'a> Tokenizer<'a> {
             ranks,
             special,
             pre,
+            whole_words: g.str("tokenizer.ggml.pre") == Some("qwen4"),
             enc,
             dec,
         })
@@ -312,6 +316,12 @@ impl<'a> Tokenizer<'a> {
             text.push(self.enc[b as usize]);
             sym.push((from, text.len()));
         }
+        if self.whole_words {
+            if let Some(&id) = self.ids.get(text.as_str()) {
+                out.push(id);
+                return;
+            }
+        }
         loop {
             let mut best: Option<(u32, usize)> = None;
             for i in 0..sym.len().saturating_sub(1) {
@@ -357,6 +367,60 @@ impl<'a> Tokenizer<'a> {
                 }
             }
         }
+    }
+}
+
+/// The front of a reply's bytes that makes whole characters, taken out of `bytes`; a character split
+/// between tokens stays behind for the next token. Bytes that can never make a character (a model may
+/// write a broken sequence) go out as U+FFFD: kept, they would hold back the rest of the reply for good.
+pub fn whole(bytes: &mut Vec<u8>) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        match core::str::from_utf8(bytes) {
+            Ok(_) => {
+                out.append(bytes);
+                return out;
+            }
+            Err(e) => {
+                out.extend(bytes.drain(..e.valid_up_to()));
+                match e.error_len() {
+                    None => return out,
+                    Some(n) => {
+                        bytes.drain(..n);
+                        out.extend_from_slice("\u{FFFD}".as_bytes());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod whole_tests {
+    extern crate std;
+    use super::whole;
+    use alloc::string::String;
+    use alloc::vec;
+
+    #[test]
+    fn split_character_waits_for_its_end() {
+        let mut b = "ab".as_bytes().to_vec();
+        b.extend_from_slice(&"\u{0261}".as_bytes()[..1]);
+        assert_eq!(whole(&mut b), b"ab");
+        b.extend_from_slice(&"\u{0261}".as_bytes()[1..]);
+        assert_eq!(whole(&mut b), "\u{0261}".as_bytes());
+        assert!(b.is_empty());
+    }
+
+    #[test]
+    fn broken_bytes_do_not_hold_the_rest() {
+        // a lead byte followed by a character that cannot continue it, then more text
+        let mut b = vec![0xC9];
+        b.extend_from_slice("x\u{64e2}y".as_bytes());
+        assert_eq!(String::from_utf8(whole(&mut b)).unwrap(), "\u{FFFD}x\u{64e2}y");
+        assert!(b.is_empty());
+        let mut b = vec![0xA1, b'o', b'k'];
+        assert_eq!(String::from_utf8(whole(&mut b)).unwrap(), "\u{FFFD}ok");
     }
 }
 

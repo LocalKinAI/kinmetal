@@ -15,10 +15,12 @@ static inline float softplus(float x) { return x > 20.0f ? x : log(1.0f + exp(x)
 // eps, then each number times a weight (u3 = 1: the weight at its place in the group; 2: at its place among all)
 // and (u6 = 1) times the sigmoid of z at its place among all. A group of 32 threads to a group of numbers.
 // u0 n, u1 groups, u4 where x begins, u5 where the result goes, u7 where z begins, u8 where the weights begin; f0 eps
-kernel void gnorm(constant S &p [[buffer(0)]], const device uint *flag [[buffer(30)]], const device float *x [[buffer(1)]], const device float *w [[buffer(2)]],
-                  device float *out [[buffer(3)]], const device float *z [[buffer(4)]],
+template <bool D>
+kernel void gnorm_k(constant S &p [[buffer(0)]], const device uint *flag [[buffer(30)]], const device float *x [[buffer(1)]], const device float *w [[buffer(2)]],
+                  device float *out [[buffer(3)]], const device float *z [[buffer(4)]], constant uint *ts [[buffer(29)]],
                   uint3 tg [[threadgroup_position_in_grid]], ushort ti [[thread_index_in_simdgroup]]) {
     if (flag[0] != 0u) return;   // an order after a layer whose experts are not all in the arena does nothing
+    if (D && tg.z) { x = tk_at(x, tg.z, ts[1]); out = tk_at(out, tg.z, ts[3]); z = tk_at(z, tg.z, ts[4]); }
     uint n = p.u[0], g = tg.x;
     float ss = 0.0f;
     for (uint i = ti; i < n; i += 32) {
@@ -35,16 +37,21 @@ kernel void gnorm(constant S &p [[buffer(0)]], const device uint *flag [[buffer(
         out[p.u[5] + g * n + i] = v;
     }
 }
+typedef decltype(gnorm_k<false>) gnorm_t;
+template [[host_name("gnorm")]] kernel gnorm_t gnorm_k<false>;
+template [[host_name("gnorm_deep")]] kernel gnorm_t gnorm_k<true>;
 
 // The same for long groups (the streams: 2,560 numbers each): a threadgroup of 1024 threads to a group, each
 // thread two or three numbers, the 32 groups of threads' sums added up in turn. (With `gnorm`'s one group of 32
 // threads to a stream the 97 mixes of a token cost 4 ms beside their products.) The sum's order is another than
 // `gnorm`'s: the last bit of a result may differ.
-kernel void gnormw(constant S &p [[buffer(0)]], const device uint *flag [[buffer(30)]], const device float *x [[buffer(1)]], const device float *w [[buffer(2)]],
-                   device float *out [[buffer(3)]], const device float *z [[buffer(4)]],
+template <bool D>
+kernel void gnormw_k(constant S &p [[buffer(0)]], const device uint *flag [[buffer(30)]], const device float *x [[buffer(1)]], const device float *w [[buffer(2)]],
+                   device float *out [[buffer(3)]], const device float *z [[buffer(4)]], constant uint *ts [[buffer(29)]],
                    uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                    ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     if (flag[0] != 0u) return;
+    if (D && tg.z) { x = tk_at(x, tg.z, ts[1]); out = tk_at(out, tg.z, ts[3]); z = tk_at(z, tg.z, ts[4]); }
     threadgroup float part[32];
     uint n = p.u[0], g = tg.x;
     float ss = 0.0f;
@@ -66,6 +73,9 @@ kernel void gnormw(constant S &p [[buffer(0)]], const device uint *flag [[buffer
         out[p.u[5] + g * n + i] = v;
     }
 }
+typedef decltype(gnormw_k<false>) gnormw_t;
+template [[host_name("gnormw")]] kernel gnormw_t gnormw_k<false>;
+template [[host_name("gnormw_deep")]] kernel gnormw_t gnormw_k<true>;
 
 // x[u1 + i] = silu(x[u1 + i] / f0), i < u0 (the mix's narrow middle)
 kernel void mixmid(constant S &p [[buffer(0)]], const device uint *flag [[buffer(30)]], device float *x [[buffer(1)]], uint i [[thread_position_in_grid]]) {
@@ -89,23 +99,31 @@ kernel void mixout(constant S &p [[buffer(0)]], const device uint *flag [[buffer
 
 // Every stream takes the block's output by its own weight: R[s n + i] += o[u3 + i] * 2 sigmoid(inj[u2 + s] / hc).
 // u0 n, u1 hc
-kernel void combine(constant S &p [[buffer(0)]], const device uint *flag [[buffer(30)]], device float *R [[buffer(1)]], const device float *o [[buffer(2)]],
-                    const device float *inj [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+template <bool D>
+kernel void combine_k(constant S &p [[buffer(0)]], const device uint *flag [[buffer(30)]], device float *R [[buffer(1)]], const device float *o [[buffer(2)]],
+                    const device float *inj [[buffer(3)]], constant uint *ts [[buffer(29)]], uint3 gid [[thread_position_in_grid]]) {
     if (flag[0] != 0u) return;   // an order after a layer whose experts are not all in the arena does nothing
+    uint i = gid.x;
+    if (D && gid.z) { R = tk_at(R, gid.z, ts[1]); o = tk_at(o, gid.z, ts[2]); inj = tk_at(inj, gid.z, ts[3]); }
     // (u4: rows of several tokens one after another, or 0 for one: a row's result is n numbers, its inject hc)
     uint n = p.u[0], hc = p.u[1], row = i / (n * hc), rem = i % (n * hc);
     if (row >= max(p.u[4], 1u)) return;
     R[i] += o[p.u[3] + row * n + rem % n] * (2.0f * sigmoid(inj[p.u[2] + row * hc + rem / n] / float(hc)));
 }
+typedef decltype(combine_k<false>) combine_t;
+template [[host_name("combine")]] kernel combine_t combine_k<false>;
+template [[host_name("combine_deep")]] kernel combine_t combine_k<true>;
 
 // A mix's up product with its end (`mixout`) in one order: a group of 32 threads to a number c of
 // the one stream, working out the hc rows s n + c (each as `mv` works a row out) and then the stream's number as
 // mixout has it, sum over s of xn[s n + c] sigmoid(row), over hc. u: n_used hc, ff n. The same to the bit as mv +
 // mixout; one order less a mix, and the gates never written.
-kernel void mvmix(constant P &p [[buffer(0)]], const device uint *flag [[buffer(30)]], const device uchar *W [[buffer(1)]], const device float4 *x [[buffer(2)]],
-                  const device float *xn [[buffer(3)]], device float *out [[buffer(4)]],
+template <bool D>
+kernel void mvmix_k(constant P &p [[buffer(0)]], const device uint *flag [[buffer(30)]], const device uchar *W [[buffer(1)]], const device float4 *x [[buffer(2)]],
+                  const device float *xn [[buffer(3)]], device float *out [[buffer(4)]], constant uint *ts [[buffer(29)]],
                   uint3 tg [[threadgroup_position_in_grid]], ushort ti [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
     if (flag[0] != 0u) return;   // an order after a layer whose experts are not all in the arena does nothing
+    if (D && tg.z) { x = tk_at(x, tg.z, ts[2]); xn = tk_at(xn, tg.z, ts[3]); out = tk_at(out, tg.z, ts[4]); }
     uint c = tg.x * p.sgs + sg, n = p.ff, hc = p.n_used;
     if (c >= n) return;
     float a = 0.0f;
@@ -115,15 +133,75 @@ kernel void mvmix(constant P &p [[buffer(0)]], const device uint *flag [[buffer(
     }
     if (ti == 0) out[c] = a / float(hc);
 }
+typedef decltype(mvmix_k<false>) mvmix_t;
+template [[host_name("mvmix")]] kernel mvmix_t mvmix_k<false>;
+template [[host_name("mvmix_deep")]] kernel mvmix_t mvmix_k<true>;
+
+// `mvmix` with a group of 32 threads to each of a number's hc rows (each row worked out as mvmix works it out),
+// the rows' gates met in the group's memory and the number made by the first group in mvmix's order: the same
+// to the bit, hc times the groups at work (mvmix: hc rows one after another, 24 of a group's 32 threads idle on a
+// row of 256). A threadgroup: p.rps numbers, hc groups each.
+template <bool D>
+kernel void mvmixs_k(constant P &p [[buffer(0)]], const device uint *flag [[buffer(30)]], const device uchar *W [[buffer(1)]], const device float4 *x [[buffer(2)]],
+                  const device float *xn [[buffer(3)]], device float *out [[buffer(4)]], constant uint *ts [[buffer(29)]],
+                  uint3 tg [[threadgroup_position_in_grid]], ushort ti [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    if (flag[0] != 0u) return;   // an order after a layer whose experts are not all in the arena does nothing
+    if (D && tg.z) { x = tk_at(x, tg.z, ts[2]); xn = tk_at(xn, tg.z, ts[3]); out = tk_at(out, tg.z, ts[4]); }
+    threadgroup float gs[32];
+    uint n = p.ff, hc = p.n_used, q = sg / hc, s = sg % hc;
+    uint c = tg.x * p.rps + q;
+    float g = 0.0f;
+    if (c < n) g = simd_sum(row_part(p.kind, W, ulong(s * n + c) * p.rowb, x, p.units, ti));
+    if (ti == 0) gs[sg] = g;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (s != 0 || ti != 0 || c >= n) return;
+    float a = 0.0f;
+    for (uint k = 0; k < hc; k++) a += xn[k * n + c] * sigmoid(gs[q * hc + k]);
+    out[c] = a / float(hc);
+}
+typedef decltype(mvmixs_k<false>) mvmixs_t;
+template [[host_name("mvmixs")]] kernel mvmixs_t mvmixs_k<false>;
+template [[host_name("mvmixs_deep")]] kernel mvmixs_t mvmixs_k<true>;
+
+// `mvmix` for rows of 8 units or fewer (a mix's up, 256 numbers a row): a group of 32 threads to a number, 8 threads
+// to each of its hc ≤ 4 rows, each thread the unit mvmix's thread of its place works out; a row's 8 sums met as
+// simd_sum meets them, neighbours first (lane ^ 1, ^ 2, ^ 4: measured the same to the bit on the M3 Ultra, halves
+// first not; the 24 idle threads' zeros change nothing); the number then made as mvmix makes it. A row's work in 8
+// threads instead of 32: a mix's up 16.0 → 11.4 µs.
+template <bool D>
+kernel void mvmix8_k(constant P &p [[buffer(0)]], const device uint *flag [[buffer(30)]], const device uchar *W [[buffer(1)]], const device float4 *x [[buffer(2)]],
+                  const device float *xn [[buffer(3)]], device float *out [[buffer(4)]], constant uint *ts [[buffer(29)]],
+                  uint3 tg [[threadgroup_position_in_grid]], ushort ti [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    if (flag[0] != 0u) return;   // an order after a layer whose experts are not all in the arena does nothing
+    if (D && tg.z) { x = tk_at(x, tg.z, ts[2]); xn = tk_at(xn, tg.z, ts[3]); out = tk_at(out, tg.z, ts[4]); }
+    uint n = p.ff, hc = p.n_used, c = tg.x * p.sgs + sg;
+    if (c >= n) return;
+    uint s = ti / 8, l = ti % 8;
+    float v = 0.0f;
+    if (s < hc && l < p.units) v += unit(p.kind, W, ulong(s * n + c) * p.rowb, x, l);
+    v += simd_shuffle_xor(v, 1);
+    v += simd_shuffle_xor(v, 2);
+    v += simd_shuffle_xor(v, 4);
+    float g0 = simd_shuffle(v, 0), g1 = simd_shuffle(v, 8), g2 = simd_shuffle(v, 16), g3 = simd_shuffle(v, 24);
+    if (ti != 0) return;
+    float a = 0.0f;
+    for (uint k = 0; k < hc; k++) a += xn[k * n + c] * sigmoid(k == 0 ? g0 : k == 1 ? g1 : k == 2 ? g2 : g3);
+    out[c] = a / float(hc);
+}
+typedef decltype(mvmix8_k<false>) mvmix8_t;
+template [[host_name("mvmix8")]] kernel mvmix8_t mvmix8_k<false>;
+template [[host_name("mvmix8_deep")]] kernel mvmix8_t mvmix8_k<true>;
 
 // `combine` and then the next mix's norm (`gnormw` with a weight per stream) in one order, a threadgroup of 1024
 // to a stream: the stream's numbers take the block's output as combine has it, are written, and are normed in
 // gnormw's order. The same to the bit as the two. u0 n, u1 hc, u2 where the inject numbers begin; f0 eps.
-kernel void combnorm(constant S &p [[buffer(0)]], const device uint *flag [[buffer(30)]], device float *R [[buffer(1)]], const device float *o [[buffer(2)]],
-                     const device float *inj [[buffer(3)]], const device float *w [[buffer(4)]], device float *out [[buffer(5)]],
+template <bool D>
+kernel void combnorm_k(constant S &p [[buffer(0)]], const device uint *flag [[buffer(30)]], device float *R [[buffer(1)]], const device float *o [[buffer(2)]],
+                     const device float *inj [[buffer(3)]], const device float *w [[buffer(4)]], device float *out [[buffer(5)]], constant uint *ts [[buffer(29)]],
                      uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                      ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     if (flag[0] != 0u) return;
+    if (D && tg.z) { R = tk_at(R, tg.z, ts[1]); o = tk_at(o, tg.z, ts[2]); inj = tk_at(inj, tg.z, ts[3]); out = tk_at(out, tg.z, ts[5]); }
     threadgroup float part[32];
     uint n = p.u[0], hc = p.u[1], g = tg.x;
     float take = 2.0f * sigmoid(inj[p.u[2] + g] / float(hc));
@@ -143,6 +221,9 @@ kernel void combnorm(constant S &p [[buffer(0)]], const device uint *flag [[buff
     float s = 1.0f / sqrt(tot / float(n) + p.f[0]);
     for (uint k = 0, i = tid; i < n; i += 1024, k++) out[g * n + i] = v[k] * s * w[g * n + i];
 }
+typedef decltype(combnorm_k<false>) combnorm_t;
+template [[host_name("combnorm")]] kernel combnorm_t combnorm_k<false>;
+template [[host_name("combnorm_deep")]] kernel combnorm_t combnorm_k<true>;
 
 // out[u1 + i] = x[u0 + i], i < u2
 kernel void copyf(constant S &p [[buffer(0)]], const device uint *flag [[buffer(30)]], const device float *x [[buffer(1)]], device float *out [[buffer(2)]], uint i [[thread_position_in_grid]]) {
@@ -171,23 +252,28 @@ kernel void conv(constant S &p [[buffer(0)]], const device uint *flag [[buffer(3
 // The delta rule: value head h keeps 128 rows of 128 (row j = what value j has learned of the keys); each row
 // decays, takes the key by how far its answer to it is from the value, and answers the query. A group of 32
 // threads to a row (four numbers a thread). u0 d (128), u1 key heads, u4..u7 where alpha, dt, a and beta begin;
-// f0 1 / sqrt(d). qk: the normed queries then keys; act: the values after them.
-kernel void delta(constant S &p [[buffer(0)]], const device uint *flag [[buffer(30)]], device float *st [[buffer(1)]], const device float *qk [[buffer(2)]],
+// f0 1 / sqrt(d). qk: the normed queries then keys; act: the values after them. (`deltao`, for a pass of several
+// tokens: the state taken from `from` and left in `st`, another buffer, so that the state as a token found it
+// stays where it was, without a copy; a row's numbers are read and written by the same thread.)
+template <bool O>
+kernel void delta_k(constant S &p [[buffer(0)]], const device uint *flag [[buffer(30)]], device float *st [[buffer(1)]], const device float *qk [[buffer(2)]],
                   const device float *act [[buffer(3)]], const device float *alpha [[buffer(4)]], const device float *dt [[buffer(5)]],
                   const device float *aa [[buffer(6)]], const device float *beta [[buffer(7)]], device float *attn [[buffer(8)]],
+                  const device float *from [[buffer(9)]],
                   uint3 tg [[threadgroup_position_in_grid]], ushort ti [[thread_index_in_simdgroup]]) {
     if (flag[0] != 0u) return;   // an order after a layer whose experts are not all in the arena does nothing
     uint d = p.u[0], hk = p.u[1], g = tg.x, h = g / d, j = g % d, kh = h % hk;
     float decay = exp(softplus(alpha[p.u[4] + h] + dt[p.u[5] + h]) * aa[p.u[6] + h]);
     float b = sigmoid(beta[p.u[7] + h]);
     device float *col = st + (ulong(h) * d + j) * d;
+    const device float *src = O ? from + (ulong(h) * d + j) * d : col;
     const device float *k = qk + (hk + kh) * d;
     const device float *q = qk + kh * d;
     float c[4];
     float sk = 0.0f;
     for (uint m = 0; m < 4; m++) {
         uint i = ti + 32 * m;
-        c[m] = col[i] * decay;
+        c[m] = src[i] * decay;
         sk += c[m] * k[i];
     }
     sk = simd_sum(sk);
@@ -201,6 +287,61 @@ kernel void delta(constant S &p [[buffer(0)]], const device uint *flag [[buffer(
     }
     at = simd_sum(at);
     if (ti == 0) attn[h * d + j] = at;
+}
+typedef decltype(delta_k<false>) delta_t;
+template [[host_name("delta")]] kernel delta_t delta_k<false>;
+template [[host_name("deltao")]] kernel delta_t delta_k<true>;
+
+// ---- a pass of several tokens through the decode path's orders (a token and the drafts after it), where the
+// state layers' recurrences go from one token to the next: the same arithmetic as `conv` and `delta` token after
+// token, in one order each.
+// `conv` for u4 tokens in turn: token t's row of qkv u5 floats after the one before's, its result `ch` after. u6 = 1:
+// before the second token writes its place in the history, what was there is kept in `save` (from u7), to go back
+// to the history as the first token left it.
+kernel void convk(constant S &p [[buffer(0)]], const device uint *flag [[buffer(30)]], const device float *qkv [[buffer(1)]], const device float *kern [[buffer(2)]],
+                  device float *hist [[buffer(3)]], device float *act [[buffer(4)]], device float *save [[buffer(5)]], uint i [[thread_position_in_grid]]) {
+    if (flag[0] != 0u) return;
+    uint ch = p.u[0];
+    if (i >= ch) return;
+    for (uint t = 0; t < p.u[4]; t++) {
+        uint pos = p.u[1] + t;
+        float v = qkv[t * p.u[5] + i];
+        float c = 0.0f;
+        for (uint back = 3; back >= 1; back--) {
+            if (pos >= back) c += kern[p.u[3] + i * 4 + 3 - back] * hist[p.u[2] + ((pos - back) % 3) * ch + i];
+        }
+        c += kern[p.u[3] + i * 4 + 3] * v;
+        if (t == 1 && p.u[6] == 1) save[p.u[7] + i] = hist[p.u[2] + (pos % 3) * ch + i];
+        hist[p.u[2] + (pos % 3) * ch + i] = v;
+        act[t * ch + i] = c / (1.0f + exp(-c));
+    }
+}
+// ---- the drafting block's input (llama.cpp's qwen4exp graph_mtp): for a row t, its token's own row normed by
+// enorm, and the streams the model left after the token before (h) each normed by its own row of hnorm, side by
+// side, a stream's 2n numbers (what eh_proj then takes to the block's n). A threadgroup of 1024 a stream and half:
+// tg.x = 2 (t hc + s) + which (0: the token's row, the same for every stream; 1: stream s of h). Row t's token
+// row at e + t n; its streams at h + (t - u2) n hc, and with u2 = 1 row 0's at h0 (the rows before lie elsewhere).
+// u0 n, u1 hc, u2 shift; f0 eps.
+kernel void mtpin(constant S &p [[buffer(0)]], const device uint *flag [[buffer(30)]], const device float *e [[buffer(1)]], const device float *h0 [[buffer(2)]],
+                  const device float *h [[buffer(3)]], const device float *en [[buffer(4)]], const device float *hn [[buffer(5)]], device float *X [[buffer(6)]],
+                  uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                  ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    if (flag[0] != 0u) return;
+    threadgroup float part[32];
+    uint n = p.u[0], hc = p.u[1], shift = p.u[2], which = tg.x % 2, ts = tg.x / 2, t = ts / hc, s = ts % hc;
+    const device float *hrow = (shift == 1 && t == 0) ? h0 : h + ulong(t - shift) * hc * n;
+    const device float *src = which == 0 ? e + ulong(t) * n : hrow + s * n;
+    const device float *w = which == 0 ? en : hn + s * n;
+    device float *dst = X + ulong(ts) * 2 * n + which * n;
+    float ss = 0.0f;
+    for (uint i = tid; i < n; i += 1024) ss += src[i] * src[i];
+    ss = simd_sum(ss);
+    if (lane == 0) part[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (uint k = 0; k < 32; k++) tot += part[k];
+    float sc = 1.0f / sqrt(tot / float(n) + p.f[0]);
+    for (uint i = tid; i < n; i += 1024) dst[i] = src[i] * sc * w[i];
 }
 
 // An attention layer's query heads (out of `full`, where a head's query and its gate lie side by side), key heads
@@ -388,29 +529,41 @@ struct Lay {
 kernel void route(constant S &p [[buffer(0)]], device uint *flag [[buffer(30)]], const device float *lg [[buffer(1)]],
                   device uint *sel [[buffer(2)]], device float *sw [[buffer(3)]], const device uint *smap [[buffer(4)]],
                   const device Lay *lay [[buffer(5)]], device ulong *offs [[buffer(6)]], device ulong *doff [[buffer(7)]],
-                  uint3 tg [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
+                  uint3 tg [[threadgroup_position_in_grid]], ushort i [[thread_index_in_simdgroup]]) {
     if (flag[0] != 0u) return;
     // (a prompt's tokens: a threadgroup a token, token t's numbers u5 after the one before's, its shares u6;
     // u4 = 1: the host finds the places itself, nothing is looked up here)
     uint il = p.u[0], ne = p.u[1], used = p.u[2], t = tg.x;
     lg += t * p.u[5];
-    sel += t * used;
+    sel += t * (p.u[7] ? p.u[7] : used);   // (u7: a pass of several tokens writing, a token's picks of every block that far apart)
     sw += t * p.u[6];
-    if (i < ne) {
-        float l = lg[i];
-        uint rank = 0;
-        for (uint j = 0; j < ne; j++) {
-            float o = lg[j];
-            rank += (o > l || (o == l && j < i)) ? 1u : 0u;
+    offs += t * 2 * used;
+    doff += t * used;
+    // One group of 32 threads (ne <= 512, used < 32): thread i holds the numbers i, i + 32, ...; the likeliest
+    // are taken one at a time, the largest number and of equal ones the lower-numbered, which is the order the
+    // ranks gave (a thread an expert counting the numbers above its own: 25 us a block, 512 threads on one core).
+    float v[16];
+    uint per = (ne + 31) / 32;
+    for (uint k = 0; k < 16; k++) v[k] = (k < per && i + 32 * k < ne) ? lg[i + 32 * k] : -INFINITY;
+    uint picks[32];
+    for (uint r = 0; r < used; r++) {
+        float b = -INFINITY;
+        uint bk = 16;
+        for (uint k = 0; k < per; k++) {
+            if (i + 32 * k < ne && (bk == 16 || v[k] > b)) { b = v[k]; bk = k; }
         }
-        if (rank < used) sel[il * used + rank] = i;
+        float m = simd_max(b);
+        uint idx = (bk < 16 && b == m) ? i + 32 * bk : 0xFFFFFFFFu;
+        uint w = simd_min(idx);
+        picks[r] = w;
+        if (w == idx) v[bk] = -INFINITY;
     }
-    threadgroup_barrier(mem_flags::mem_device);
     if (i < used) {
-        float top = lg[sel[il * used]];
+        sel[il * used + i] = picks[i];
+        float top = lg[picks[0]];
         float sum = 0.0f;
-        for (uint k = 0; k < used; k++) sum += exp(lg[sel[il * used + k]] - top);
-        uint e = sel[il * used + i];
+        for (uint k = 0; k < used; k++) sum += exp(lg[picks[k]] - top);
+        uint e = picks[i];
         sw[i] = exp(lg[e] - top) / sum;
         if (p.u[4] == 1) return;
         uint s = smap[il * ne + e];
@@ -442,7 +595,8 @@ kernel void route(constant S &p [[buffer(0)]], device uint *flag [[buffer(30)]],
 // them (32 entries from the first on, what is left in a tile of 32, 16 or 8) into three runs of `u4` tiles, and
 // the runs' sizes as the grids of the experts' orders (three numbers a part and run). Its three parts' places are
 // found as the router finds them. u0 entries, u1 block, u2 a page's bytes, u3 the first entry's row, u4 a run's
-// room, u5 row groups of gate and up, u6 of down, u7 1: tiles of 8
+// room, u5 row groups of gate and up, u6 of down, u7 1: tiles of 8, u8 picks a token, u9 experts a block (512 or
+// fewer: the threads past them count nothing)
 struct ETile {
     ulong off[3];
     uint start, cnt;
@@ -497,14 +651,14 @@ kernel void egroup(constant S &p [[buffer(0)]], device uint *flag [[buffer(30)]]
         if (c == 0u) continue;
         for (uint j = 0; j < m; j++) {
             if (uint(part[j]) == e) {
-                ent[start + k] = p.u[3] + (j0 + j) / 10u;
+                ent[start + k] = p.u[3] + (j0 + j) / p.u[8];
                 pos[j0 + j] = start + k;
                 k++;
             }
         }
     }
     if (c == 0u) return;
-    uint s = smap[il * 512 + e];
+    uint s = smap[il * p.u[9] + e];
     if (s == 0xFFFFFFFFu) {
         flag[0] = il + 1;
         return;

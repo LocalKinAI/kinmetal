@@ -15,6 +15,18 @@ struct P {
     uint units2, pad0, pad1, pad2;
 };
 
+
+// A pass of several tokens (a token with the drafts after it): each order is run for every token at once, the
+// grid's depth a token, and token tk's rows of a buffer lie ts[slot] bytes after the one before's (ts bound at
+// 29; 0 for weights, kept keys and the like). With one token tk is 0 and nothing moves.
+// A pass of several tokens (the drafting's token and guess): the orders that run a token the grid deep are each two
+// kernels of one template, NAME (D false: a token at a time, not a word of the pass in it) and NAME_deep (D true:
+// the grid's depth the token, its rows `ts` (buffer 29) bytes on per token). Not one kernel for both: the token's
+// place found in it, or even its shift behind a function constant that is false, every token took longer (mvn's
+// alone 0.1 ms). The two give the same sums bit for bit (fngpu's FN_DRAFT: "the logits bit for bit").
+template <typename T> static inline const device T *tk_at(const device T *b, uint tk, uint s) { return (const device T *)((const device uchar *)b + ulong(tk) * s); }
+template <typename T> static inline device T *tk_at(device T *b, uint tk, uint s) { return (device T *)((device uchar *)b + ulong(tk) * s); }
+
 static inline uint rd32(const device uchar *W, ulong o) {
     const device ushort *p = (const device ushort *)(W + o);
     return uint(p[0]) | (uint(p[1]) << 16);
@@ -106,6 +118,37 @@ static inline float unit_q6k(const device uchar *W, ulong row, const device floa
     const device uchar *sc = W + blk + 192 + n * 8 + lh;
     return half_at(W, blk + 208) * (float(as_type<char>(sc[0])) * sum4(a1) + float(as_type<char>(sc[2])) * sum4(a2)
          + float(as_type<char>(sc[4])) * sum4(a3) + float(as_type<char>(sc[6])) * sum4(a4));
+}
+
+// unit_q6k for two vectors at once (a pass of two tokens' head): the weights read and unpacked once, each
+// vector's sums as unit_q6k makes them (the same to the bit).
+static inline void unit_q6k2(const device uchar *W, ulong row, const device float4 *x, const device float4 *y, uint u, thread float &rx, thread float &ry) {
+    const uint lo = 0x0F0F0F0Fu, two = 0x03030303u;
+    ulong blk = row + (u / 4) * 210;
+    uint n = (u >> 1) & 1, lh = u & 1;
+    ulong ql = blk + n * 64 + lh * 16, qh = blk + 128 + n * 32 + lh * 16;
+    uint xb = (u / 4) * 64 + n * 32 + lh * 4;
+    float4 a1 = float4(0.0f), a2 = float4(0.0f), a3 = float4(0.0f), a4 = float4(0.0f);
+    float4 b1 = float4(0.0f), b2 = float4(0.0f), b3 = float4(0.0f), b4 = float4(0.0f);
+    for (uint i = 0; i < 4; i++) {
+        uint a = rd32(W, ql + 4 * i), b = rd32(W, ql + 32 + 4 * i), h = rd32(W, qh + 4 * i);
+        float4 w1 = float4(as_type<uchar4>((a & lo) | ((h & two) << 4))) - 32.0f;
+        float4 w2 = float4(as_type<uchar4>((b & lo) | (((h >> 2) & two) << 4))) - 32.0f;
+        float4 w3 = float4(as_type<uchar4>(((a >> 4) & lo) | (((h >> 4) & two) << 4))) - 32.0f;
+        float4 w4 = float4(as_type<uchar4>(((b >> 4) & lo) | (((h >> 6) & two) << 4))) - 32.0f;
+        a1 += w1 * x[xb + i];
+        a2 += w2 * x[xb + 8 + i];
+        a3 += w3 * x[xb + 16 + i];
+        a4 += w4 * x[xb + 24 + i];
+        b1 += w1 * y[xb + i];
+        b2 += w2 * y[xb + 8 + i];
+        b3 += w3 * y[xb + 16 + i];
+        b4 += w4 * y[xb + 24 + i];
+    }
+    const device uchar *sc = W + blk + 192 + n * 8 + lh;
+    float d = half_at(W, blk + 208), s0 = float(as_type<char>(sc[0])), s2 = float(as_type<char>(sc[2])), s4 = float(as_type<char>(sc[4])), s6 = float(as_type<char>(sc[6]));
+    rx = d * (s0 * sum4(a1) + s2 * sum4(a2) + s4 * sum4(a3) + s6 * sum4(a4));
+    ry = d * (s0 * sum4(b1) + s2 * sum4(b2) + s4 * sum4(b3) + s6 * sum4(b4));
 }
 
 // IQ4_XS: 136 bytes: a half, 16 bits of the eight scales' high parts, 4 bytes of their low parts, 128 bytes of
@@ -222,6 +265,69 @@ static inline float unit_iq2s(const device uchar *W, ulong row, const device flo
     return half_at(W, blk) * 0.25f * ((0.5f + float(scb & 0xFu)) * sum4(a0) + (0.5f + float(scb >> 4)) * sum4(a1));
 }
 
+// IQ2_XXS: 66 bytes: a half, then two words for each 32 weights: four places (8 bits) in a table of 256 eights,
+// and 4 x 7 bits of signs (the eighth makes the minus signs even) with 4 bits of scale. Unit: 32 weights.
+static inline float unit_iq2xxs(const device uchar *W, ulong row, const device float4 *x, uint u) {
+    ulong blk = row + (u / 8) * 66;
+    uint ib = u & 7;
+    uint a0 = rd32(W, blk + 2 + 8 * ib), a1 = rd32(W, blk + 6 + 8 * ib);
+    uint xb = u * 8;
+    float4 acc = float4(0.0f);
+    for (uint l = 0; l < 4; l++) {
+        uint at = (a0 >> (8 * l)) & 255u;
+        uint s7 = (a1 >> (7 * l)) & 127u;
+        uint s = s7 | ((popcount(s7) & 1u) << 7);
+        acc += float4(as_type<uchar4>(G2XXS[2 * at])) * sgn4(s) * x[xb + 2 * l]
+             + float4(as_type<uchar4>(G2XXS[2 * at + 1])) * sgn4(s >> 4) * x[xb + 2 * l + 1];
+    }
+    return half_at(W, blk) * (0.5f + float(a1 >> 28)) * 0.25f * sum4(acc);
+}
+
+// IQ2_XS: 74 bytes: a half, 32 halves (9 bits of place in a table of 512 eights, 7 of signs), 8 bytes of scales
+// (two to a byte). Unit: 32 weights (four eights, two to a scale).
+static inline float unit_iq2xs(const device uchar *W, ulong row, const device float4 *x, uint u) {
+    ulong blk = row + (u / 8) * 74;
+    uint ib = u & 7;
+    const device ushort *qs = (const device ushort *)(W + blk + 2 + 8 * ib);
+    uint scb = W[blk + 66 + ib];
+    uint xb = u * 8;
+    float4 a0 = float4(0.0f), a1 = float4(0.0f);
+    for (uint l = 0; l < 4; l++) {
+        uint q = qs[l], at = q & 511u, s7 = q >> 9;
+        uint s = s7 | ((popcount(s7) & 1u) << 7);
+        float4 t = float4(as_type<uchar4>(G2XS[2 * at])) * sgn4(s) * x[xb + 2 * l]
+                 + float4(as_type<uchar4>(G2XS[2 * at + 1])) * sgn4(s >> 4) * x[xb + 2 * l + 1];
+        if (l < 2) a0 += t; else a1 += t;
+    }
+    return half_at(W, blk) * 0.25f * ((0.5f + float(scb & 0xFu)) * sum4(a0) + (0.5f + float(scb >> 4)) * sum4(a1));
+}
+
+// IQ1_M: 56 bytes: 32 bytes of places' low 8 bits, 16 of their high 3 bits and a shift's sign (two eights to a
+// byte), 8 of scales (3 bits to 16 weights) whose top nibbles together are the block's half. The table's eights
+// are -1, 0, +1, each moved by an eighth up or down. Unit: 32 weights (four eights, two to a scale).
+static inline float iq1m_d(const device uchar *W, ulong blk) {
+    const device ushort *sc = (const device ushort *)(W + blk + 48);
+    ushort bits = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
+    return float(as_type<half>(bits));
+}
+static inline float unit_iq1m(const device uchar *W, ulong row, const device float4 *x, uint u) {
+    ulong blk = row + (u / 8) * 56;
+    uint ib = u & 7;
+    const device uchar *qs = W + blk + 4 * ib;
+    uint h0 = W[blk + 32 + 2 * ib], h1 = W[blk + 33 + 2 * ib];
+    uint s = uint(*(const device ushort *)(W + blk + 48 + 2 * (ib / 2))) >> (6 * (ib & 1));
+    uint at[4] = {uint(qs[0]) | ((h0 << 8) & 0x700u), uint(qs[1]) | ((h0 << 4) & 0x700u), uint(qs[2]) | ((h1 << 8) & 0x700u), uint(qs[3]) | ((h1 << 4) & 0x700u)};
+    float dl[4] = {(h0 & 0x08u) ? -0.125f : 0.125f, (h0 & 0x80u) ? -0.125f : 0.125f, (h1 & 0x08u) ? -0.125f : 0.125f, (h1 & 0x80u) ? -0.125f : 0.125f};
+    uint xb = u * 8;
+    float a0 = 0.0f, a1 = 0.0f;
+    for (uint l = 0; l < 4; l++) {
+        float4 xa = x[xb + 2 * l], xc = x[xb + 2 * l + 1];
+        float t = sum4(float4(as_type<char4>(G1S[2 * at[l]])) * xa + float4(as_type<char4>(G1S[2 * at[l] + 1])) * xc) + dl[l] * sum4(xa + xc);
+        if (l < 2) a0 += t; else a1 += t;
+    }
+    return iq1m_d(W, blk) * (float(2 * (s & 7u) + 1) * a0 + float(2 * ((s >> 3) & 7u) + 1) * a1);
+}
+
 // BF16: a float's upper 16 bits. F16: a half. F32. Unit: 32 weights.
 static inline float unit_bf16(const device uchar *W, ulong row, const device float4 *x, uint u) {
     const device ushort *p = (const device ushort *)(W + row + ulong(u) * 64);
@@ -265,6 +371,9 @@ static inline float unit(uint kind, const device uchar *W, ulong row, const devi
         case 18: return unit_iq3xxs(W, row, x, u);
         case 21: return unit_iq3s(W, row, x, u);
         case 22: return unit_iq2s(W, row, x, u);
+        case 16: return unit_iq2xxs(W, row, x, u);
+        case 17: return unit_iq2xs(W, row, x, u);
+        case 29: return unit_iq1m(W, row, x, u);
         case 30: return unit_bf16(W, row, x, u);
         case 1: return unit_f16(W, row, x, u);
         default: return unit_f32(W, row, x, u);
@@ -279,10 +388,14 @@ static inline float row_part(uint kind, const device uchar *W, ulong row, const 
 }
 
 // out[ooff + r] (+)= W's row r . x, 32 threads to a row
-kernel void mv(constant P &p [[buffer(0)]], const device uint *flag [[buffer(30)]], const device uchar *W [[buffer(1)]], const device float4 *x [[buffer(2)]],
-               device float *out [[buffer(3)]],
+template <bool D>
+kernel void mv_k(constant P &p [[buffer(0)]], const device uint *flag [[buffer(30)]], const device uchar *W [[buffer(1)]], const device float4 *x [[buffer(2)]],
+               device float *out [[buffer(3)]], constant uint *ts [[buffer(29)]],
                uint3 tg [[threadgroup_position_in_grid]], ushort ti [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
     if (flag[0] != 0u) return;   // an order after a layer whose experts are not all in the arena does nothing
+    // (a pass of several tokens: a token the grid deep. Laid out instead a token's threadgroups beside the
+    // other's, the threadgroup's token found by a division, every token took 0.55 ms longer, the pass no less)
+    if (D && tg.z) { x = tk_at(x, tg.z, ts[2]); out = tk_at(out, tg.z, ts[3]); }
     uint r0 = (tg.x * p.sgs + sg) * p.rps;
     for (uint k = 0; k < p.rps; k++) {
         uint r = r0 + k;
@@ -291,6 +404,37 @@ kernel void mv(constant P &p [[buffer(0)]], const device uint *flag [[buffer(30)
         if (ti == 0) {
             if (p.flags & 1) v += out[p.ooff + r];
             out[p.ooff + r] = v;
+        }
+    }
+}
+typedef decltype(mv_k<false>) mv_t;
+template [[host_name("mv")]] kernel mv_t mv_k<false>;
+template [[host_name("mv_deep")]] kernel mv_t mv_k<true>;
+
+// `mv` of a Q6_K matrix for a pass of two tokens (the head's): each row read once for both, each token's sum made
+// as mv_deep makes it. x: the first token's vector, the second's ts[2] bytes on; out likewise by ts[3].
+kernel void mvq6two(constant P &p [[buffer(0)]], const device uint *flag [[buffer(30)]], const device uchar *W [[buffer(1)]], const device float4 *x [[buffer(2)]],
+               device float *out [[buffer(3)]], constant uint *ts [[buffer(29)]],
+               uint3 tg [[threadgroup_position_in_grid]], ushort ti [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    if (flag[0] != 0u) return;   // an order after a layer whose experts are not all in the arena does nothing
+    const device float4 *y = tk_at(x, 1, ts[2]);
+    device float *out2 = tk_at(out, 1, ts[3]);
+    uint r0 = (tg.x * p.sgs + sg) * p.rps;
+    for (uint k = 0; k < p.rps; k++) {
+        uint r = r0 + k;
+        if (r >= p.rows) return;
+        float s = 0.0f, t = 0.0f;
+        for (uint u = ti; u < p.units; u += 32) {
+            float a, b;
+            unit_q6k2(W, ulong(r) * p.rowb, x, y, u, a, b);
+            s += a;
+            t += b;
+        }
+        float v = simd_sum(s), w = simd_sum(t);
+        if (ti == 0) {
+            if (p.flags & 1) { v += out[p.ooff + r]; w += out2[p.ooff + r]; }
+            out[p.ooff + r] = v;
+            out2[p.ooff + r] = w;
         }
     }
 }
@@ -364,14 +508,18 @@ kernel void down(constant P &p [[buffer(0)]], const device uint *flag [[buffer(3
 struct MN {
     uint n, sgs, rps, flags;
     uint rows[8], kind[8], rowb[8], units[8], ooff[8], xoff[8];   // xoff: where the matrix's vector begins, in fours of floats
+    uint tsx, tso;   // a pass of several tokens: the bytes between tokens' x, and between their out (here, not at 29: with
+                     // a 13th buffer the order took longer, a token's 0.12 ms, even where the pipeline never reads it)
 };
-kernel void mvn(constant MN &p [[buffer(0)]], const device uint *flag [[buffer(30)]],
+template <bool D>
+kernel void mvn_k(constant MN &p [[buffer(0)]], const device uint *flag [[buffer(30)]],
                 const device uchar *W0 [[buffer(1)]], const device uchar *W1 [[buffer(2)]], const device uchar *W2 [[buffer(3)]],
                 const device uchar *W3 [[buffer(4)]], const device uchar *W4 [[buffer(5)]], const device uchar *W5 [[buffer(6)]],
                 const device uchar *W6 [[buffer(7)]], const device uchar *W7 [[buffer(8)]],
                 const device float4 *x [[buffer(9)]], device float *out [[buffer(10)]],
                 uint3 tg [[threadgroup_position_in_grid]], ushort ti [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
     if (flag[0] != 0u) return;   // an order after a layer whose experts are not all in the arena does nothing
+    if (D && tg.z) { x = tk_at(x, tg.z, p.tsx); out = tk_at(out, tg.z, p.tso); }
     uint r0 = (tg.x * p.sgs + sg) * p.rps;
     for (uint k = 0; k < p.rps; k++) {
         uint r = r0 + k, j = 0;
@@ -394,14 +542,65 @@ kernel void mvn(constant MN &p [[buffer(0)]], const device uint *flag [[buffer(3
         }
     }
 }
+typedef decltype(mvn_k<false>) mvn_t;
+template [[host_name("mvn")]] kernel mvn_t mvn_k<false>;
+template [[host_name("mvn_deep")]] kernel mvn_t mvn_k<true>;
+
+// `mvn` for matrices of few long rows (a mix's down and inject, a router): a threadgroup of p.sgs groups of 32 to
+// a row, the groups working out the row's units in turn (thread ti's m-th unit, ti + 32 m, by group m % sgs) into
+// the group's memory, and the first group adding each thread's units in mvn's order and the 32 threads' sums as
+// mvn does: the same to the bit, with sgs times the threads at work. A thread's units: 32 at most.
+template <bool D>
+kernel void mvns_k(constant MN &p [[buffer(0)]], const device uint *flag [[buffer(30)]],
+                const device uchar *W0 [[buffer(1)]], const device uchar *W1 [[buffer(2)]], const device uchar *W2 [[buffer(3)]],
+                const device uchar *W3 [[buffer(4)]], const device uchar *W4 [[buffer(5)]], const device uchar *W5 [[buffer(6)]],
+                const device uchar *W6 [[buffer(7)]], const device uchar *W7 [[buffer(8)]],
+                const device float4 *x [[buffer(9)]], device float *out [[buffer(10)]],
+                uint3 tg [[threadgroup_position_in_grid]], ushort ti [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    if (flag[0] != 0u) return;   // an order after a layer whose experts are not all in the arena does nothing
+    if (D && tg.z) { x = tk_at(x, tg.z, p.tsx); out = tk_at(out, tg.z, p.tso); }
+    threadgroup float part[32 * 32];
+    uint r = tg.x, j = 0;
+    while (j < p.n && r >= p.rows[j]) {
+        r -= p.rows[j];
+        j++;
+    }
+    if (j >= p.n) return;
+    const device uchar *W = j == 0 ? W0 : j == 1 ? W1 : j == 2 ? W2 : j == 3 ? W3 : j == 4 ? W4 : j == 5 ? W5 : j == 6 ? W6 : W7;
+    uint units = p.units[j], m_all = (units + 31) / 32;
+    for (uint m = sg; m < m_all; m += p.sgs) {
+        uint u = ti + 32 * m;
+        if (u < units) part[m * 32 + ti] = unit(p.kind[j], W, ulong(r) * p.rowb[j], x + p.xoff[j], u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0) return;
+    float s = 0.0f;
+    for (uint m = 0; m < m_all; m++) {
+        if (ti + 32 * m < units) s += part[m * 32 + ti];
+    }
+    float v = simd_sum(s);
+    if (ti == 0) {
+        if (p.flags & 1) v += out[p.ooff[j] + r];
+        if ((p.flags & 4) && j == 0) {
+            v = v / float(p.flags >> 8);
+            v = v / (1.0f + exp(-v));
+        }
+        out[p.ooff[j] + r] = v;
+    }
+}
+typedef decltype(mvns_k<false>) mvns_t;
+template [[host_name("mvns")]] kernel mvns_t mvns_k<false>;
+template [[host_name("mvns_deep")]] kernel mvns_t mvns_k<true>;
 
 // `gateup` with the expert every token goes through as one more after the picked ones: its gate (GS: kind2,
 // rowb2, units2) and its up (US: pad0, pad1, pad2 are its kind, bytes and units to a row) are tensors of their own.
-kernel void gateup2(constant P &p [[buffer(0)]], const device uint *flag [[buffer(30)]], const device uchar *GE [[buffer(1)]], const device uchar *UE [[buffer(2)]],
+template <bool D>
+kernel void gateup2_k(constant P &p [[buffer(0)]], const device uint *flag [[buffer(30)]], const device uchar *GE [[buffer(1)]], const device uchar *UE [[buffer(2)]],
                     const device ulong *off [[buffer(3)]], const device float4 *h [[buffer(4)]], device float *act [[buffer(5)]],
-                    const device uchar *GS [[buffer(6)]], const device uchar *US [[buffer(7)]],
+                    const device uchar *GS [[buffer(6)]], const device uchar *US [[buffer(7)]], constant uint *ts [[buffer(29)]],
                     uint3 tg [[threadgroup_position_in_grid]], ushort ti [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
     if (flag[0] != 0u) return;   // an order after a layer whose experts are not all in the arena does nothing
+    if (D && tg.z) { off = tk_at(off, tg.z, ts[3]); h = tk_at(h, tg.z, ts[4]); act = tk_at(act, tg.z, ts[5]); }
     uint r0 = (tg.x * p.sgs + sg) * p.rps;
     for (uint k = 0; k < p.rps; k++) {
         uint r = r0 + k;
@@ -425,14 +624,19 @@ kernel void gateup2(constant P &p [[buffer(0)]], const device uint *flag [[buffe
         }
     }
 }
+typedef decltype(gateup2_k<false>) gateup2_t;
+template [[host_name("gateup2")]] kernel gateup2_t gateup2_k<false>;
+template [[host_name("gateup2_deep")]] kernel gateup2_t gateup2_k<true>;
 
 // `down` with the shared expert's down rows (DS: kind, rowb, units) times its own result (after the picked
 // experts' in act) added: the picked experts' sum first, as `down` leaves it, then the shared one's as `mv` adds it.
-kernel void down2(constant P &p [[buffer(0)]], const device uint *flag [[buffer(30)]], const device uchar *DE [[buffer(1)]], const device ulong *off [[buffer(2)]],
+template <bool D>
+kernel void down2_k(constant P &p [[buffer(0)]], const device uint *flag [[buffer(30)]], const device uchar *DE [[buffer(1)]], const device ulong *off [[buffer(2)]],
                   const device float4 *act [[buffer(3)]], const device float *sw [[buffer(4)]], device float *out [[buffer(5)]],
-                  const device uchar *DS [[buffer(6)]],
+                  const device uchar *DS [[buffer(6)]], constant uint *ts [[buffer(29)]],
                   uint3 tg [[threadgroup_position_in_grid]], ushort ti [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
     if (flag[0] != 0u) return;   // an order after a layer whose experts are not all in the arena does nothing
+    if (D && tg.z) { off = tk_at(off, tg.z, ts[2]); act = tk_at(act, tg.z, ts[3]); sw = tk_at(sw, tg.z, ts[4]); out = tk_at(out, tg.z, ts[5]); }
     uint r0 = (tg.x * p.sgs + sg) * p.rps;
     for (uint k = 0; k < p.rps; k++) {
         uint r = r0 + k;
@@ -452,3 +656,6 @@ kernel void down2(constant P &p [[buffer(0)]], const device uint *flag [[buffer(
         }
     }
 }
+typedef decltype(down2_k<false>) down2_t;
+template [[host_name("down2")]] kernel down2_t down2_k<false>;
+template [[host_name("down2_deep")]] kernel down2_t down2_k<true>;

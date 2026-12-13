@@ -103,7 +103,51 @@ pub fn rope(x: &mut [f32], pos: usize, n_rot: usize, freq_base: f32) {
     }
 }
 
+/// Which of a place's numbers (0 the time, 1 the row, 2 the column) turns pair `j` of a head: llama.cpp's
+/// interleaved M-RoPE (ggml's imrope) takes them in turn, time, row, column, as far as each one's section goes.
+/// A token's place is the same number three times, and turns a head as `rope` does.
+pub fn axis(j: usize, sections: &[usize; 4]) -> usize {
+    let s = j % sections.iter().sum::<usize>().max(1);
+    if s % 3 == 1 && s < 3 * sections[1] {
+        1
+    } else if s % 3 == 2 && s < 3 * sections[2] {
+        2
+    } else {
+        0
+    }
+}
+
+/// The cosine and sine of each pair a head is turned by at `place` (pairs j and j + n_rot / 2, as `rope`): each of
+/// the three numbers turned on by itself, as ggml does, so a token's are `rope`'s to the bit.
+pub fn turns(place: [u32; 3], n_rot: usize, freq_base: f32, sections: &[usize; 4]) -> Vec<f32> {
+    let scale = freq_base.powf(-2.0 / n_rot as f32);
+    let mut th = [place[0] as f32, place[1] as f32, place[2] as f32];
+    let mut out = Vec::with_capacity(n_rot);
+    for j in 0..n_rot / 2 {
+        let t = th[axis(j, sections)];
+        out.extend([t.cos(), t.sin()]);
+        for x in th.iter_mut() {
+            *x *= scale;
+        }
+    }
+    out
+}
+
+/// `rope` at a place of three numbers (`turns`).
+pub fn rope_at(x: &mut [f32], place: [u32; 3], n_rot: usize, freq_base: f32, sections: &[usize; 4]) {
+    let cs = turns(place, n_rot, freq_base, sections);
+    for j in 0..n_rot / 2 {
+        let (c, s) = (cs[2 * j], cs[2 * j + 1]);
+        let (x0, x1) = (x[j], x[j + n_rot / 2]);
+        x[j] = x0 * c - x1 * s;
+        x[j + n_rot / 2] = x0 * s + x1 * c;
+    }
+}
+
 pub struct Shape {
+    /// how many of a head's turned pairs go by a place's time, row and column (llama.cpp's interleaved M-RoPE;
+    /// a file without them: all by the time)
+    pub sections: [usize; 4],
     pub heads: usize,
     pub kv_heads: usize,
     pub head: usize,
@@ -120,7 +164,12 @@ pub struct Shape {
 impl Shape {
     pub fn of(m: &Model) -> Shape {
         let u = |k: &str| m.uint(&format!("qwen4exp.{k}")).unwrap_or_else(|| panic!("the file has no qwen4exp.{k}")) as usize;
+        let sections = match m.ints("qwen4exp.rope.dimension_sections") {
+            Some(s) if s.len() == 4 => [s[0] as usize, s[1] as usize, s[2] as usize, s[3] as usize],
+            _ => [u("rope.dimension_count") / 2, 0, 0, 0],
+        };
         Shape {
+            sections,
             heads: u("attention.head_count"),
             kv_heads: u("attention.head_count_kv"),
             head: u("attention.key_length"),
@@ -400,7 +449,7 @@ pub fn run(m: &Model, k: &Kept, like: bool, fed: bool, t: &mut Tally, upto: usiz
     let toks = k.tokens();
     c.wide = toks.len() >= 32;
     let (n, hc, nt) = (c.n_embd, c.hc, toks.len());
-    let n_layer = (m.uint("qwen4exp.block_count").unwrap() as usize).min(upto);
+    let n_layer = crate::refmodel::n_layer(m).min(upto);
     let emb: Vec<Vec<f32>> = toks.iter().map(|t| rows(m, "token_embd.weight", *t as usize, 1)).collect();
     t.cmp(k, "model.input_embed", "model.input_embed", &emb.concat());
     let ple_emb: Vec<Vec<f32>> = toks
@@ -506,7 +555,7 @@ pub fn run(m: &Model, k: &Kept, like: bool, fed: bool, t: &mut Tally, upto: usiz
         }
         eprintln!("block {il} ({}) {:.1} s", if state { "state" } else { "attention" }, t0.elapsed().as_secs_f64());
     }
-    if n_layer < m.uint("qwen4exp.block_count").unwrap() as usize {
+    if n_layer < crate::refmodel::n_layer(m) {
         return Run { logits: Vec::new(), picks, n_vocab: 0 };
     }
     // ---- the head: one more mix (nothing injected), then the vocabulary's matrix

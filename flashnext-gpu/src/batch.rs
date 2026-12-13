@@ -6,24 +6,19 @@
 //! of a chunk wants more experts than the arena has slots of that size — and the arena is left holding what the
 //! chunk's last tokens picked. The kept state (state layers, keys and values, the n-gram history, the indexer's
 //! keys) is the decode path's own: writing goes on from it.
-use crate::engine::{get, put, su, Engine, PLE_RING, PROJ_ALPHA, PROJ_BETA, PROJ_IK, PROJ_IQ, PROJ_K, PROJ_V, PROJ_Z};
+#![allow(non_snake_case)]
+use crate::engine::{get, put, su, Dm, Engine, PLE_RING};
 use flashnext::refmodel::{ple_rows, rows};
+use flashnext::whole::turns;
 use metal::{Buffer, ComputeCommandEncoderRef};
 
-const N: usize = 2560;
-const HC: usize = 4;
-const RW: usize = N * HC; // a token's streams
-const LOW: usize = 320;
-const PROJ: usize = 16480;
-const FF: usize = 640;
-const LOG: usize = 520;
 
 /// A chunk's rows: every buffer holds `cap` tokens' worth, a token after another.
 pub struct Rows {
     pub cap: usize,
     /// the tokens whose experts there is room for at once (the buffers the experts' products use)
     pub ecap: usize,
-    r: Buffer,
+    pub(crate) r: Buffer,
     xn: Buffer,
     /// the mixes' narrow middles (320 a token), then their four inject numbers a token
     lo: Buffer,
@@ -49,7 +44,7 @@ pub struct Rows {
     pq: Buffer,
     pg: Buffer,
     pgate: Buffer,
-    cs: Buffer,
+    pub(crate) cs: Buffer,
     mask: Buffer,
     /// the shared expert's gate and up products (640 + 640 a token)
     shgu: Buffer,
@@ -92,6 +87,8 @@ impl<'a> Engine<'a> {
     /// Room for stretches of `cap` tokens through a block's first part, and for the experts of `ecap` tokens at
     /// once (`ecap` ≥ `cap`).
     fn rows(&mut self, cap: usize, ecap: usize) {
+        #[allow(unused_variables)]
+        let Dm { N, HC, RW, LOW, PROJ, FF, LOG, NE, NU, PROJ_Z, PROJ_ALPHA, PROJ_BETA, PROJ_K, PROJ_V, PROJ_IQ, PROJ_IK } = self.dm;
         let ecap = ecap.max(cap);
         if self.bt.as_ref().map_or(false, |b| b.cap >= cap && b.ecap >= ecap) {
             return;
@@ -102,16 +99,18 @@ impl<'a> Engine<'a> {
         self.bt = None;
         self.bt = Some(Rows {
             cap, ecap, r: fl(cap * RW), xn: fl(cap * RW), lo: fl(cap * (LOW + HC)), gt: fl(cap * RW), x: fl(cap * N), proj: fl(cap * PROJ), act: fl(cap * RW), qk: fl(cap * 2 * d * self.c.k_heads),
-            att: fl(cap * d * self.c.v_heads), fin: fl(cap * d * self.c.v_heads), out: fl(ecap * N), q: fl(cap * qh), gated: fl(cap * qh), pre: fl(cap * qh), log: fl(cap * LOG), eact: fl(cap * 11 * FF),
-            sw: fl(ecap * 12), sel: self.g.bytes(cap * 10 * 4), offs: self.g.bytes(cap * 20 * 8), doff: self.g.bytes(cap * 10 * 8), emb: fl(cap * N), pk: fl(cap * (RW + N)), pq: fl(cap * RW), pg: fl(cap * RW),
+            att: fl(cap * d * self.c.v_heads), fin: fl(cap * d * self.c.v_heads), out: fl(ecap * N), q: fl(cap * qh), gated: fl(cap * qh), pre: fl(cap * qh), log: fl(cap * LOG), eact: fl(cap * (NU + 1) * FF),
+            sw: fl(ecap * (NU + 2)), sel: self.g.bytes(cap * NU * 4), offs: self.g.bytes(cap * (2 * NU) * 8), doff: self.g.bytes(cap * NU * 8), emb: fl(cap * N), pk: fl(cap * (RW + N)), pq: fl(cap * RW), pg: fl(cap * RW),
             pgate: fl(cap * 8), cs: fl(cap * 64), mask: fl(cap * self.ncap), shgu: fl(ecap * 2 * FF),
-            xg: fl(ecap * 10 * N), gu: fl(ecap * 10 * 2 * FF), ea: fl(ecap * 10 * FF), ye: fl(ecap * 10 * N), shx: fl(ecap * FF), osh: fl(ecap * N),
-            ent: self.g.bytes(ecap * 10 * 4), pos: self.g.bytes(ecap * 10 * 4), tiles: self.g.bytes((ecap * 10 + 1536) * 32), grid: self.g.bytes(256), lsel: self.g.bytes(64 * 10 * 4), scb: None, lst: None, lcnt: self.g.bytes(cap * 4), scl: None, lmax: 0,
+            xg: fl(ecap * NU * N), gu: fl(ecap * NU * 2 * FF), ea: fl(ecap * NU * FF), ye: fl(ecap * NU * N), shx: fl(ecap * FF), osh: fl(ecap * N),
+            ent: self.g.bytes(ecap * NU * 4), pos: self.g.bytes(ecap * NU * 4), tiles: self.g.bytes((ecap * NU + 1536) * 32), grid: self.g.bytes(256), lsel: self.g.bytes(64 * NU * 4), scb: None, lst: None, lcnt: self.g.bytes(cap * 4), scl: None, lmax: 0,
         });
     }
 
     /// A mix for the chunk's `nt` tokens: their streams in `r` → the one stream each in `x`, the inject numbers kept.
-    fn b_mix(&self, enc: &ComputeCommandEncoderRef, prefix: &str, nt: usize) {
+    pub(crate) fn b_mix(&self, enc: &ComputeCommandEncoderRef, prefix: &str, nt: usize) {
+        #[allow(unused_variables)]
+        let Dm { N, HC, RW, LOW, PROJ, FF, LOG, NE, NU, PROJ_Z, PROJ_ALPHA, PROJ_BETA, PROJ_K, PROJ_V, PROJ_IQ, PROJ_IK } = self.dm;
         let (b, g) = (self.bt.as_ref().unwrap(), &self.g);
         g.small(enc, "gnormw", &su(&[N as u32, HC as u32, 0, 2, 0, 0, 0, 0, 0, HC as u32], &[self.c.eps]), &[(&b.r, 0), (self.fb(&format!("{prefix}_norm.weight")), 0), (&b.xn, 0), (&b.xn, 0)], HC * nt, true);
         let down = self.wt(&format!("{prefix}_down.weight"));
@@ -126,6 +125,8 @@ impl<'a> Engine<'a> {
 
     /// Every token's streams take what is in its row of `out`, by its inject numbers.
     fn b_combine(&self, enc: &ComputeCommandEncoderRef, nt: usize) {
+        #[allow(unused_variables)]
+        let Dm { N, HC, RW, LOW, PROJ, FF, LOG, NE, NU, PROJ_Z, PROJ_ALPHA, PROJ_BETA, PROJ_K, PROJ_V, PROJ_IQ, PROJ_IK } = self.dm;
         let b = self.bt.as_ref().unwrap();
         self.g.small(enc, "combine", &su(&[N as u32, HC as u32, (b.cap * LOW) as u32, 0, nt as u32], &[]), &[(&b.r, 0), (&b.out, 0), (&b.lo, 0)], nt * RW, false);
     }
@@ -133,6 +134,8 @@ impl<'a> Engine<'a> {
     /// A state layer for the chunk: its four products for all the tokens at once, then token after token (the
     /// convolution's history and the delta rule's state go from one to the next), then its last product for all.
     fn b_state(&self, enc: &ComputeCommandEncoderRef, il: usize, pos0: usize, nt: usize) {
+        #[allow(unused_variables)]
+        let Dm { N, HC, RW, LOW, PROJ, FF, LOG, NE, NU, PROJ_Z, PROJ_ALPHA, PROJ_BETA, PROJ_K, PROJ_V, PROJ_IQ, PROJ_IK } = self.dm;
         let (b, c, g) = (self.bt.as_ref().unwrap(), &self.c, &self.g);
         let (d, hk, hv) = (c.state, c.k_heads, c.v_heads);
         let (si, ch, qkw, hw) = (self.state_of[il].unwrap(), RW, 2 * d * hk, d * hv);
@@ -163,7 +166,22 @@ impl<'a> Engine<'a> {
     }
 
     /// An attention layer's projections for the chunk, the indexer's raw keys kept at the tokens' cells.
-    fn b_attn_a(&self, enc: &ComputeCommandEncoderRef, il: usize, pos0: usize, nt: usize) {
+    /// A stretch's keys and values kept at its cells (the first order of `b_attn_l`), nothing more: what the
+    /// drafting block keeps of a prompt.
+    pub(crate) fn b_keep_kv(&self, enc: &ComputeCommandEncoderRef, il: usize, pos0: usize, nt: usize) {
+        let Dm { PROJ, PROJ_K, PROJ_V, .. } = self.dm;
+        let (b, sh, g) = (self.bt.as_ref().unwrap(), &self.sh, &self.g);
+        let ai = self.attn_of[il].unwrap();
+        let (hd, nh, nkv, qh) = (sh.head as u32, sh.heads as u32, sh.kv_heads as u32, sh.heads * sh.head);
+        let t = |s: &str| format!("blk.{il}.{s}");
+        let (qn, kn) = (self.fb(&t("attn_q_norm.weight")), self.fb(&t("attn_k_norm.weight")));
+        let p = su(&[hd, nh, nkv, pos0 as u32, 0, PROJ_K as u32, PROJ_V as u32, nt as u32, PROJ as u32, qh as u32], &[self.c.eps]);
+        g.small(enc, "aprepb", &p, &[(&b.proj, 0), (&b.proj, 0), (qn, 0), (kn, 0), (&b.cs, 0), (&b.q, 0), (&self.kc[ai], 0), (&self.vc[ai], 0)], nt * (sh.heads + 2 * sh.kv_heads), true);
+    }
+
+    pub(crate) fn b_attn_a(&self, enc: &ComputeCommandEncoderRef, il: usize, pos0: usize, nt: usize) {
+        #[allow(unused_variables)]
+        let Dm { N, HC, RW, LOW, PROJ, FF, LOG, NE, NU, PROJ_Z, PROJ_ALPHA, PROJ_BETA, PROJ_K, PROJ_V, PROJ_IQ, PROJ_IK } = self.dm;
         let (b, g) = (self.bt.as_ref().unwrap(), &self.g);
         let (ai, d) = (self.attn_of[il].unwrap(), self.sh.idx_dim);
         let t = |s: &str| format!("blk.{il}.{s}");
@@ -176,6 +194,8 @@ impl<'a> Engine<'a> {
     /// The attention itself, token after token (each token's key and value kept before the next looks), then the
     /// layer's last product for all. `masked[i]`: token i looks only at what its row of the mask lets through.
     fn b_attn_b(&self, enc: &ComputeCommandEncoderRef, il: usize, pos0: usize, nt: usize, masked: &[bool]) {
+        #[allow(unused_variables)]
+        let Dm { N, HC, RW, LOW, PROJ, FF, LOG, NE, NU, PROJ_Z, PROJ_ALPHA, PROJ_BETA, PROJ_K, PROJ_V, PROJ_IQ, PROJ_IK } = self.dm;
         let (b, sh, g) = (self.bt.as_ref().unwrap(), &self.sh, &self.g);
         let ai = self.attn_of[il].unwrap();
         let (hd, nh, nkv, qh) = (sh.head as u32, sh.heads as u32, sh.kv_heads as u32, sh.heads * sh.head);
@@ -208,6 +228,8 @@ impl<'a> Engine<'a> {
     /// The attention for a stretch whose tokens look at the cells of their lists (`Rows::lst`, written by the host
     /// from the indexer's choice): every token's keys and values kept, then scores, shares and mix over the lists.
     fn b_attn_l(&self, enc: &ComputeCommandEncoderRef, il: usize, pos0: usize, nt: usize) {
+        #[allow(unused_variables)]
+        let Dm { N, HC, RW, LOW, PROJ, FF, LOG, NE, NU, PROJ_Z, PROJ_ALPHA, PROJ_BETA, PROJ_K, PROJ_V, PROJ_IQ, PROJ_IK } = self.dm;
         let (b, sh, g) = (self.bt.as_ref().unwrap(), &self.sh, &self.g);
         let ai = self.attn_of[il].unwrap();
         let (hd, nh, nkv, qh) = (sh.head as u32, sh.heads as u32, sh.kv_heads as u32, sh.heads * sh.head);
@@ -238,21 +260,25 @@ impl<'a> Engine<'a> {
 
     /// The routers' products for the chunk and the routers' turn (picks and shares; the host finds the places).
     fn b_router(&self, enc: &ComputeCommandEncoderRef, il: usize, nt: usize) {
+        #[allow(unused_variables)]
+        let Dm { N, HC, RW, LOW, PROJ, FF, LOG, NE, NU, PROJ_Z, PROJ_ALPHA, PROJ_BETA, PROJ_K, PROJ_V, PROJ_IQ, PROJ_IK } = self.dm;
         let (b, g) = (self.bt.as_ref().unwrap(), &self.g);
         let t = |s: &str| format!("blk.{il}.{s}");
-        g.mvnb(enc, &[(self.wt(&t("ffn_gate_inp.weight")), 0, LOG), (self.wt(&t("ffn_gate_inp_shexp.weight")), 512, LOG)], (&b.x, 0, N), &b.log, nt);
-        g.small(enc, "route", &su(&[0, 512, 10, crate::arena::PG as u32, 1, LOG as u32, 12], &[]), &[(&b.log, 0), (&b.sel, 0), (&b.sw, 0), (&self.smap, 0), (&self.lay, 0), (&b.offs, 0), (&b.doff, 0)], nt, true);
+        g.mvnb(enc, &[(self.wt(&t("ffn_gate_inp.weight")), 0, LOG), (self.wt(&t("ffn_gate_inp_shexp.weight")), NE, LOG)], (&b.x, 0, N), &b.log, nt);
+        g.small(enc, "route", &su(&[0, NE as u32, NU as u32, crate::arena::PG as u32, 1, LOG as u32, (NU + 2) as u32], &[]), &[(&b.log, 0), (&b.sel, 0), (&b.sw, 0), (&self.smap, 0), (&self.lay, 0), (&b.offs, 0), (&b.doff, 0)], nt, true);
     }
 
     /// The experts of tokens `from..to` of the chunk (their places written by the host), token after token.
     fn b_experts(&self, enc: &ComputeCommandEncoderRef, il: usize, from: usize, to: usize) {
+        #[allow(unused_variables)]
+        let Dm { N, HC, RW, LOW, PROJ, FF, LOG, NE, NU, PROJ_Z, PROJ_ALPHA, PROJ_BETA, PROJ_K, PROJ_V, PROJ_IQ, PROJ_IK } = self.dm;
         let (b, g) = (self.bt.as_ref().unwrap(), &self.g);
         let l = &self.arena.layers[il];
         let t = |s: &str| format!("blk.{il}.{s}");
         let (gs, us, ds) = (self.wt(&t("ffn_gate_shexp.weight")), self.wt(&t("ffn_up_shexp.weight")), self.wt(&t("ffn_down_shexp.weight")));
         for i in from..to {
-            g.gateup2_at(enc, l.parts[0].kind, N, FF, 10, (&self.abuf, 0), (&self.abuf, 0), (&b.offs, (i * 20 * 8) as u64), gs, us, (&b.x, (i * N * 4) as u64), (&b.eact, (i * 11 * FF * 4) as u64), false, 1);
-            g.down2_at(enc, l.parts[2].kind, FF, N, 10, (&self.abuf, 0), (&b.doff, (i * 10 * 8) as u64), ds, (&b.eact, (i * 11 * FF * 4) as u64), (&b.sw, (i * 12 * 4) as u64), &b.out, i * N, false, 1);
+            g.gateup2_at(enc, l.parts[0].kind, N, FF, NU, (&self.abuf, 0), (&self.abuf, 0), (&b.offs, (i * (2 * NU) * 8) as u64), gs, us, (&b.x, (i * N * 4) as u64), (&b.eact, (i * (NU + 1) * FF * 4) as u64), false, 1);
+            g.down2_at(enc, l.parts[2].kind, FF, N, NU, (&self.abuf, 0), (&b.doff, (i * NU * 8) as u64), ds, (&b.eact, (i * (NU + 1) * FF * 4) as u64), (&b.sw, (i * (NU + 2) * 4) as u64), &b.out, i * N, false, 1);
         }
     }
 
@@ -263,9 +289,11 @@ impl<'a> Engine<'a> {
     /// there (the entries in `ent` are rows of it too); `from`: their first row in the chunk's own buffers.
     #[allow(clippy::too_many_arguments)]
     fn b_experts_g(&self, enc: &ComputeCommandEncoderRef, il: usize, x: Option<&Buffer>, x_from: usize, from: usize, to: usize, groups: &[(crate::arena::Place, usize, usize)]) {
+        #[allow(unused_variables)]
+        let Dm { N, HC, RW, LOW, PROJ, FF, LOG, NE, NU, PROJ_Z, PROJ_ALPHA, PROJ_BETA, PROJ_K, PROJ_V, PROJ_IQ, PROJ_IK } = self.dm;
         let (b, g) = (self.bt.as_ref().unwrap(), &self.g);
         let x = x.unwrap_or(&b.x);
-        let (nt, n_ent) = (to - from, (to - from) * 10);
+        let (nt, n_ent) = (to - from, (to - from) * NU);
         g.small(enc, "egather", &su(&[N as u32, n_ent as u32], &[]), &[(x, 0), (&b.ent, 0), (&b.xg, 0)], n_ent * N, false);
         // Tiles of 32, and what is left of an expert's entries in a tile of 16, or of 8 for 8 or fewer: a tile's
         // product is as wide as its kind of tile whatever it holds, and a short prompt gives an expert a few
@@ -299,10 +327,12 @@ impl<'a> Engine<'a> {
     /// The experts of a stretch's `nt` tokens grouped by the graphics processor (model.metal's `egroup`): their
     /// vectors in `x` from row `x_from`, their picks in the stretch's `sel`. Only where every expert is in the arena.
     fn b_experts_gpu(&self, enc: &ComputeCommandEncoderRef, il: usize, x: &Buffer, x_from: usize, nt: usize) {
+        #[allow(unused_variables)]
+        let Dm { N, HC, RW, LOW, PROJ, FF, LOG, NE, NU, PROJ_Z, PROJ_ALPHA, PROJ_BETA, PROJ_K, PROJ_V, PROJ_IQ, PROJ_IK } = self.dm;
         let (b, g) = (self.bt.as_ref().unwrap(), &self.g);
         let room = (b.ecap * 10 / 17 + 2).max(512);
         let eight = std::env::var("FN_TMIX8").map_or(true, |v| v != "0");
-        let p = su(&[(nt * 10) as u32, il as u32, crate::arena::PG as u32, x_from as u32, room as u32, FF.div_ceil(64) as u32, N.div_ceil(64) as u32, eight as u32], &[]);
+        let p = su(&[(nt * NU) as u32, il as u32, crate::arena::PG as u32, x_from as u32, room as u32, FF.div_ceil(64) as u32, N.div_ceil(64) as u32, eight as u32, NU as u32, NE as u32], &[]);
         g.small(enc, "egroup", &p, &[(&b.sel, 0), (&self.smap, 0), (&self.lay, 0), (&b.ent, 0), (&b.pos, 0), (&b.tiles, 0), (&b.grid, 0)], 1, true);
         let sets: Vec<Set> = [32usize, 16, 8].iter().enumerate().map(|(class, w)| Set { at: (class * room * 32) as u64, n: None, w: *w, class }).collect();
         self.b_experts_rest(enc, il, Some(x), x_from, 0, nt, &sets);
@@ -312,12 +342,14 @@ impl<'a> Engine<'a> {
     /// every token goes through, and the sum (`eadd`) into `out`.
     #[allow(clippy::too_many_arguments)]
     fn b_experts_rest(&self, enc: &ComputeCommandEncoderRef, il: usize, x: Option<&Buffer>, x_from: usize, from: usize, nt: usize, sets: &[Set]) {
+        #[allow(unused_variables)]
+        let Dm { N, HC, RW, LOW, PROJ, FF, LOG, NE, NU, PROJ_Z, PROJ_ALPHA, PROJ_BETA, PROJ_K, PROJ_V, PROJ_IQ, PROJ_IK } = self.dm;
         let (b, g) = (self.bt.as_ref().unwrap(), &self.g);
         let x = x.unwrap_or(&b.x);
         let l = &self.arena.layers[il];
         let t = |s: &str| format!("blk.{il}.{s}");
         let (gs, us, ds) = (self.wt(&t("ffn_gate_shexp.weight")), self.wt(&t("ffn_up_shexp.weight")), self.wt(&t("ffn_down_shexp.weight")));
-        let n_ent = nt * 10;
+        let n_ent = nt * NU;
         if sets.iter().any(|s| s.n.is_none()) {
             g.small(enc, "egather", &su(&[N as u32, n_ent as u32], &[]), &[(x, 0), (&b.ent, 0), (&b.xg, 0)], n_ent * N, false);
         }
@@ -338,14 +370,16 @@ impl<'a> Engine<'a> {
         g.mvnb(enc, &[(gs, from * 2 * FF, 2 * FF), (us, from * 2 * FF + FF, 2 * FF)], (x, x_from * N, N), &b.shgu, nt);
         g.small(enc, "shact", &su(&[nt as u32, FF as u32, 2 * FF as u32, FF as u32, 0], &[]), &[(&b.shgu, (from * 2 * FF * 4) as u64), (&b.shx, (from * FF * 4) as u64)], nt * FF, false);
         g.mvnb(enc, &[(ds, from * N, N)], (&b.shx, from * FF, FF), &b.osh, nt);
-        g.small(enc, "eadd", &su(&[N as u32, 10, 12, nt as u32], &[]),
-            &[(&b.ye, 0), (&b.pos, 0), (&b.sw, (from * 12 * 4) as u64), (&b.osh, (from * N * 4) as u64), (&b.out, (from * N * 4) as u64)], nt * N, false);
+        g.small(enc, "eadd", &su(&[N as u32, NU as u32, (NU + 2) as u32, nt as u32], &[]),
+            &[(&b.ye, 0), (&b.pos, 0), (&b.sw, (from * (NU + 2) * 4) as u64), (&b.osh, (from * N * 4) as u64), (&b.out, (from * N * 4) as u64)], nt * N, false);
     }
 
     /// The n-gram block for the chunk: what each token's own rows give, for all the tokens at once, then its
     /// convolution over the tokens before it (the stretch's own and the ring's), then the ring as the stretch
     /// leaves it. (Token after token it was five orders a token: 7,495 tokens, 37,000 orders.) FN_PLE_ONE=1: so again.
     fn b_ple(&self, enc: &ComputeCommandEncoderRef, il: usize, pos0: usize, nt: usize) {
+        #[allow(unused_variables)]
+        let Dm { N, HC, RW, LOW, PROJ, FF, LOG, NE, NU, PROJ_Z, PROJ_ALPHA, PROJ_BETA, PROJ_K, PROJ_V, PROJ_IQ, PROJ_IK } = self.dm;
         let (b, g) = (self.bt.as_ref().unwrap(), &self.g);
         let t = |s: &str| format!("blk.{il}.{s}");
         let (nk, nq, nc, kern) = (self.fb(&t("ple_norm_key.weight")), self.fb(&t("ple_norm_query.weight")), self.fb(&t("ple_norm_conv.weight")), self.fb(&t("ple_conv1d.weight")));
@@ -379,31 +413,27 @@ impl<'a> Engine<'a> {
 
     /// One chunk (`toks`, at most the rows there are) through every block.
     fn chunk(&mut self, toks: &[i64]) {
+        #[allow(unused_variables)]
+        let Dm { N, HC, RW, LOW, PROJ, FF, LOG, NE, NU, PROJ_Z, PROJ_ALPHA, PROJ_BETA, PROJ_K, PROJ_V, PROJ_IQ, PROJ_IK } = self.dm;
         let (nt, pos0) = (toks.len(), self.toks.len());
         assert!(pos0 + nt <= self.ncap, "the conversation is as long as this was given room for");
         // the tokens' own rows and their rows of the n-gram table, read on the host; the turns of their places
+        // (the cells taken in first: a picture's vectors and the places are the server's)
+        let picture_rows: Vec<Option<Vec<f32>>> = toks.iter().map(|t| self.admit(*t)).collect();
         {
             let b = self.bt.as_ref().unwrap();
-            let scale = self.sh.freq.powf(-2.0 / self.sh.n_rot as f32);
+            let pt = |t: i64| Engine::ple_tok(&self.c, t);
             for (i, tok) in toks.iter().enumerate() {
-                let e = rows(self.m, "token_embd.weight", *tok as usize, 1);
+                let e = picture_rows[i].clone().unwrap_or_else(|| rows(self.m, "token_embd.weight", *tok as usize, 1));
                 for s in 0..HC {
                     put(&b.r, i * RW + s * N, &e);
                 }
-                let before = |back: usize| (pos0 + i).checked_sub(back).map(|q| if q >= pos0 { toks[q - pos0] } else { self.toks[q] });
-                let prev: Vec<Option<i64>> = (1..self.c.ple_gram).map(before).collect();
-                let pe: Vec<f32> = ple_rows(&self.c, *tok, &prev).iter().flat_map(|r| rows(self.m, "per_layer_token_embd.weight", *r, 1)).collect();
+                let prev: Vec<Option<i64>> = (1..self.c.ple_gram).map(|back| (pos0 + i).checked_sub(back).map(|q| pt(self.toks[q]))).collect();
+                let pe: Vec<f32> = ple_rows(&self.c, pt(*tok), &prev).iter().flat_map(|r| rows(self.m, "per_layer_token_embd.weight", *r, 1)).collect();
                 put(&b.emb, i * N, &pe);
-                let mut theta = (pos0 + i) as f32;
-                let mut cs = Vec::with_capacity(64);
-                for _ in 0..self.sh.n_rot / 2 {
-                    cs.extend([theta.cos(), theta.sin()]);
-                    theta *= scale;
-                }
-                put(&b.cs, i * 64, &cs);
+                put(&b.cs, i * 64, &turns(self.places[pos0 + i], self.sh.n_rot, self.sh.freq, &self.sh.sections));
             }
         }
-        self.toks.extend_from_slice(toks);
         self.clear_flag();
         let none = vec![false; nt];
         for il in 0..self.n_layer {
@@ -479,7 +509,7 @@ impl<'a> Engine<'a> {
             let sel: Vec<u32> = {
                 let b = self.bt.as_ref().unwrap();
                 // SAFETY: the buffer holds ten numbers a token, and the graphics processor is not at work
-                unsafe { std::slice::from_raw_parts(b.sel.contents() as *const u32, nt * 10) }.to_vec()
+                unsafe { std::slice::from_raw_parts(b.sel.contents() as *const u32, nt * NU) }.to_vec()
             };
             let room = self.arena.classes[self.arena.layers[il].class].n;
             let mut from = 0;
@@ -487,7 +517,7 @@ impl<'a> Engine<'a> {
                 let mut ids: Vec<u32> = Vec::new();
                 let mut to = from;
                 while to < nt {
-                    let new: Vec<u32> = sel[to * 10..to * 10 + 10].iter().filter(|e| !ids.contains(e)).cloned().collect();
+                    let new: Vec<u32> = sel[to * NU..to * NU + NU].iter().filter(|e| !ids.contains(e)).cloned().collect();
                     if ids.len() + new.len() > room {
                         break;
                     }
@@ -502,14 +532,14 @@ impl<'a> Engine<'a> {
                 let mut groups: Vec<(crate::arena::Place, usize, usize)> = Vec::new();
                 if grouped {
                     // the entries laid out by expert: an entry is one pick of one token
-                    let mut ent: Vec<u32> = Vec::with_capacity((to - from) * 10);
-                    let mut pos = vec![0u32; (to - from) * 10];
+                    let mut ent: Vec<u32> = Vec::with_capacity((to - from) * NU);
+                    let mut pos = vec![0u32; (to - from) * NU];
                     for (x, e) in ids.iter().enumerate() {
                         let start = ent.len();
                         for i in from..to {
-                            for k in 0..10 {
-                                if sel[i * 10 + k] == *e {
-                                    pos[(i - from) * 10 + k] = ent.len() as u32;
+                            for k in 0..NU {
+                                if sel[i * NU + k] == *e {
+                                    pos[(i - from) * NU + k] = ent.len() as u32;
                                     ent.push(i as u32);
                                 }
                             }
@@ -526,12 +556,12 @@ impl<'a> Engine<'a> {
                     let b = self.bt.as_ref().unwrap();
                     for i in from..to {
                         let at = |e: u32| places[ids.iter().position(|x| *x == e).unwrap()];
-                        let gu: Vec<u64> = sel[i * 10..i * 10 + 10].iter().flat_map(|e| [at(*e).gate, at(*e).up]).collect();
-                        let dn: Vec<u64> = sel[i * 10..i * 10 + 10].iter().map(|e| at(*e).down).collect();
+                        let gu: Vec<u64> = sel[i * NU..i * NU + NU].iter().flat_map(|e| [at(*e).gate, at(*e).up]).collect();
+                        let dn: Vec<u64> = sel[i * NU..i * NU + NU].iter().map(|e| at(*e).down).collect();
                         // SAFETY: the buffers hold twenty and ten places a token, and the graphics processor is not at work
                         unsafe {
-                            std::ptr::copy_nonoverlapping(gu.as_ptr(), (b.offs.contents() as *mut u64).add(i * 20), 20);
-                            std::ptr::copy_nonoverlapping(dn.as_ptr(), (b.doff.contents() as *mut u64).add(i * 10), 10);
+                            std::ptr::copy_nonoverlapping(gu.as_ptr(), (b.offs.contents() as *mut u64).add(i * (2 * NU)), 2 * NU);
+                            std::ptr::copy_nonoverlapping(dn.as_ptr(), (b.doff.contents() as *mut u64).add(i * NU), NU);
                         }
                     }
                 }
@@ -548,7 +578,7 @@ impl<'a> Engine<'a> {
                 }
                 from = to;
             }
-            self.picks[il] = sel[(nt - 1) * 10..].iter().map(|e| *e as usize).collect();
+            self.picks[il] = sel[(nt - 1) * NU..].iter().map(|e| *e as usize).collect();
         }
         self.run(|e, enc| e.b_combine(enc, nt));
     }
@@ -556,8 +586,13 @@ impl<'a> Engine<'a> {
     /// A prompt's tokens taken in, `chunk` at a time; with `head`, the logits of what follows the last one are
     /// in `logits` after it.
     pub fn read(&mut self, toks: &[i64], chunk: usize, head: bool) {
+        #[allow(unused_variables)]
+        let Dm { N, HC, RW, LOW, PROJ, FF, LOG, NE, NU, PROJ_Z, PROJ_ALPHA, PROJ_BETA, PROJ_K, PROJ_V, PROJ_IQ, PROJ_IK } = self.dm;
         if toks.is_empty() {
             return;
+        }
+        if self.mtp_owe.is_some() {
+            self.mtp_settle();
         }
         if self.g.gemm_on && self.by_groups && std::env::var("FN_LM").map_or(true, |v| v != "0") {
             return self.read_lm(toks, chunk, head);
@@ -579,6 +614,8 @@ impl<'a> Engine<'a> {
     /// A stretch's tokens' lists of cells written where the attention's orders read them, with room for `most`
     /// cells a token (more room is made if there was less).
     fn lists_put(&mut self, lists: &[Vec<u32>], most: usize) {
+        #[allow(unused_variables)]
+        let Dm { N, HC, RW, LOW, PROJ, FF, LOG, NE, NU, PROJ_Z, PROJ_ALPHA, PROJ_BETA, PROJ_K, PROJ_V, PROJ_IQ, PROJ_IK } = self.dm;
         let heads = self.sh.heads;
         let most = most.next_multiple_of(64);
         let b = self.bt.as_mut().unwrap();
@@ -603,6 +640,8 @@ impl<'a> Engine<'a> {
     /// numbers are put by where the whole prompt's lie.
     #[allow(clippy::too_many_arguments)]
     fn lm_tail(&self, enc: &ComputeCommandEncoderRef, il: usize, c0: usize, nt: usize, ra: &Buffer, xa: &Buffer, inja: &Buffer) {
+        #[allow(unused_variables)]
+        let Dm { N, HC, RW, LOW, PROJ, FF, LOG, NE, NU, PROJ_Z, PROJ_ALPHA, PROJ_BETA, PROJ_K, PROJ_V, PROJ_IQ, PROJ_IK } = self.dm;
         let (b, g) = (self.bt.as_ref().unwrap(), &self.g);
         self.b_combine(enc, nt);
         self.b_mix(enc, &format!("blk.{il}.hc_ffn"), nt);
@@ -619,6 +658,8 @@ impl<'a> Engine<'a> {
     /// same results.
     #[allow(clippy::too_many_arguments)]
     fn read_one(&mut self, n: usize, pos0: usize, ra: &Buffer, xa: &Buffer, inja: &Buffer, ple_all: &[f32], cs_all: &[f32]) {
+        #[allow(unused_variables)]
+        let Dm { N, HC, RW, LOW, PROJ, FF, LOG, NE, NU, PROJ_Z, PROJ_ALPHA, PROJ_BETA, PROJ_K, PROJ_V, PROJ_IQ, PROJ_IK } = self.dm;
         let (nt, p0) = (n, pos0);
         {
             let b = self.bt.as_ref().unwrap();
@@ -655,7 +696,7 @@ impl<'a> Engine<'a> {
                 e.b_experts_gpu(enc, il, xa, 0, nt);
                 let b = e.bt.as_ref().unwrap();
                 e.g.small(enc, "combine", &su(&[N as u32, HC as u32, 0, 0, nt as u32], &[]), &[(ra, 0), (&b.out, 0), (inja, 0)], nt * RW, false);
-                e.g.small(enc, "copyu", &su(&[((nt - 1) * 10) as u32, (il * 10) as u32, 10], &[]), &[(&b.sel, 0), (&b.lsel, 0)], 10, false);
+                e.g.small(enc, "copyu", &su(&[((nt - 1) * NU) as u32, (il * NU) as u32, NU as u32], &[]), &[(&b.sel, 0), (&b.lsel, 0)], NU, false);
             }
         });
         let f = {
@@ -666,10 +707,71 @@ impl<'a> Engine<'a> {
         self.chunk_passes += self.n_layer;
         let b = self.bt.as_ref().unwrap();
         // SAFETY: the buffer holds ten numbers a block, and the graphics processor is not at work
-        let last: Vec<u32> = unsafe { std::slice::from_raw_parts(b.lsel.contents() as *const u32, self.n_layer * 10) }.to_vec();
+        let last: Vec<u32> = unsafe { std::slice::from_raw_parts(b.lsel.contents() as *const u32, self.n_layer * NU) }.to_vec();
         for il in 0..self.n_layer {
-            self.picks[il] = last[il * 10..il * 10 + 10].iter().map(|e| *e as usize).collect();
+            self.picks[il] = last[il * NU..il * NU + NU].iter().map(|e| *e as usize).collect();
         }
+    }
+
+    /// (A study: `toks` read as `read_one` reads a stretch, every kind of step in a command buffer of its own; the
+    /// graphics processor's ms by kind. The conversation goes on from them.)
+    pub fn prof_few(&mut self, toks: &[i64]) -> Vec<(String, f64)> {
+        #[allow(unused_variables)]
+        let Dm { N, HC, RW, LOW, PROJ, FF, LOG, NE, NU, PROJ_Z, PROJ_ALPHA, PROJ_BETA, PROJ_K, PROJ_V, PROJ_IQ, PROJ_IK } = self.dm;
+        let (nt, p0) = (toks.len(), self.toks.len());
+        self.rows(nt.max(16), nt.max(16));
+        let (ra, xa, inja) = (self.g.bytes(nt * RW * 4), self.g.bytes(nt * N * 4), self.g.bytes(nt * HC * 4));
+        for (i, tok) in toks.iter().enumerate() {
+            let e = self.admit(*tok).unwrap_or_else(|| rows(self.m, "token_embd.weight", *tok as usize, 1));
+            for s in 0..HC {
+                put(&ra, i * RW + s * N, &e);
+            }
+        }
+        {
+            let b = self.bt.as_ref().unwrap();
+            let mut ple: Vec<f32> = Vec::new();
+            let mut cs: Vec<f32> = Vec::new();
+            for i in 0..nt {
+                let at = p0 + i;
+                let pt = |t: i64| Engine::ple_tok(&self.c, t);
+                let prev: Vec<Option<i64>> = (1..self.c.ple_gram).map(|back| at.checked_sub(back).map(|q| pt(self.toks[q]))).collect();
+                ple.extend(ple_rows(&self.c, pt(self.toks[at]), &prev).iter().flat_map(|r| rows(self.m, "per_layer_token_embd.weight", *r, 1)));
+                let c0 = cs.len();
+                cs.extend(turns(self.places[at], self.sh.n_rot, self.sh.freq, &self.sh.sections));
+                cs.resize(c0 + 64, 0.0);
+            }
+            put(&b.emb, 0, &ple);
+            put(&b.cs, 0, &cs);
+        }
+        let lists: Vec<Vec<u32>> = (0..nt).map(|i| (0..=(p0 + i) as u32).collect()).collect();
+        self.lists_put(&lists, p0 + nt);
+        let mut by: Vec<(String, f64)> = Vec::new();
+        self.clear_flag();
+        let n = self.n_layer;
+        // (every block's steps of one kind in one command buffer, the best of five: what the kind costs the pass
+        // without a hand-over between; the conversation's state is spoilt by it)
+        let mut kind = |e: &mut Engine, what: &str, f: &dyn Fn(&Engine, &ComputeCommandEncoderRef)| {
+            let best = (0..5).map(|_| { e.clear_flag(); e.g.run(|enc| f(e, enc)) }).fold(f64::MAX, f64::min) * 1e3;
+            by.push((what.to_string(), best));
+        };
+        kind(self, "copies (3 a block)", &|e, enc| for _ in 0..n {
+            let b = e.bt.as_ref().unwrap();
+            e.g.small(enc, "copyf", &su(&[0, 0, (nt * RW) as u32], &[]), &[(&ra, 0), (&b.r, 0)], nt * RW, false);
+            e.g.small(enc, "copyf", &su(&[0, 0, (nt * RW) as u32], &[]), &[(&b.r, 0), (&ra, 0)], nt * RW, false);
+            e.g.small(enc, "copyf", &su(&[0, 0, (nt * N) as u32], &[]), &[(&b.x, 0), (&xa, 0)], nt * N, false);
+        });
+        kind(self, "mixes (2 a block)", &|e, enc| for il in 0..n { e.b_mix(enc, &format!("blk.{il}.hc_attn"), nt); e.b_mix(enc, &format!("blk.{il}.hc_ffn"), nt); });
+        kind(self, "state layers", &|e, enc| for il in 0..n { if e.is_state(il) { e.b_state(enc, il, p0, nt); } });
+        kind(self, "attention: products", &|e, enc| for il in 0..n { if !e.is_state(il) { e.b_attn_a(enc, il, p0, nt); } });
+        kind(self, "attention: over the cells", &|e, enc| for il in 0..n { if !e.is_state(il) { e.b_attn_l(enc, il, p0, nt); } });
+        kind(self, "combines (2 a block)", &|e, enc| for _ in 0..n { e.b_combine(enc, nt); let b = e.bt.as_ref().unwrap(); e.g.small(enc, "combine", &su(&[N as u32, HC as u32, 0, 0, nt as u32], &[]), &[(&ra, 0), (&b.out, 0), (&inja, 0)], nt * RW, false); });
+        kind(self, "routers", &|e, enc| for il in 0..n { e.b_router(enc, il, nt); });
+        kind(self, "experts", &|e, enc| for il in 0..n { e.b_experts_gpu(enc, il, &xa, 0, nt); });
+        kind(self, "the n-gram block", &|e, enc| for il in 0..n { if e.has_ple(il) { e.b_ple(enc, il, p0, nt); } });
+        kind(self, "the head (last row)", &|e, enc| { e.g.small(enc, "copyf", &su(&[((nt - 1) * RW) as u32, 0, RW as u32], &[]), &[(&ra, 0), (&e.r, 0)], RW, false); e.e_head(enc); });
+        let empty = self.g.run(|_| {}) * 1e3;
+        by.push(("(an empty command buffer)".to_string(), empty));
+        by
     }
 
     /// A prompt read a block at a time: all its tokens through block 0, then all through block 1, and so on (in
@@ -679,6 +781,8 @@ impl<'a> Engine<'a> {
     /// read), and an expert's matrices are multiplied with more tokens at a time. After a block's experts, what
     /// the prompt's last tokens picked is kept in the arena before the rest, since the reply goes on from them.
     pub fn read_lm(&mut self, toks: &[i64], cap: usize, head: bool) {
+        #[allow(unused_variables)]
+        let Dm { N, HC, RW, LOW, PROJ, FF, LOG, NE, NU, PROJ_Z, PROJ_ALPHA, PROJ_BETA, PROJ_K, PROJ_V, PROJ_IQ, PROJ_IK } = self.dm;
         let (n, pos0) = (toks.len(), self.toks.len());
         assert!(pos0 + n <= self.ncap, "the conversation is as long as this was given room for");
         // (a prompt of FN_AHEAD tokens or more — 2,500 unless said, 0: never — has every block's experts read ahead)
@@ -690,7 +794,7 @@ impl<'a> Engine<'a> {
         // (an arena with room for every expert of every block reads each once: then one stretch, whose products
         // have more groups to keep the graphics processor busy — 866 tokens on the M3 Ultra: 459 tok/s in four
         // stretches, 581 in one)
-        let all_held = self.arena.classes.iter().all(|c| c.n >= 512 * c.layers);
+        let all_held = self.arena.classes.iter().all(|c| c.n >= NE * c.layers);
         let pipe = !ahead && std::env::var("FN_PIPE").map_or(!all_held, |v| v != "0");
         let parts = std::env::var("FN_PIPE_PARTS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|p| *p > 0).unwrap_or(4);
         let cap = if pipe { cap.min(n.div_ceil(parts).next_multiple_of(64).max(128)) } else { cap };
@@ -712,14 +816,18 @@ impl<'a> Engine<'a> {
                 b.scb = Some(self.g.bytes(want));
             }
         }
-        let (mut sel_all, mut sw_all) = (vec![0u32; n * 10], vec![0f32; n * 12]);
+        let (mut sel_all, mut sw_all) = (vec![0u32; n * NU], vec![0f32; n * (NU + 2)]);
+        // (the tokens' own rows, kept for the drafting block where it follows the conversation)
+        let erows = self.mtp_live().then(|| self.g.bytes(n * N * 4));
         for (i, tok) in toks.iter().enumerate() {
-            let e = rows(self.m, "token_embd.weight", *tok as usize, 1);
+            let e = self.admit(*tok).unwrap_or_else(|| rows(self.m, "token_embd.weight", *tok as usize, 1));
             for s in 0..HC {
                 put(&ra, i * RW + s * N, &e);
             }
+            if let Some(er) = &erows {
+                put(er, i * N, &e);
+            }
         }
-        self.toks.extend_from_slice(toks);
         self.clear_flag();
         // the prompt's rows of the n-gram table, read once (they are the tokens' own, the same for every block that
         // has an n-gram block) and on several threads, a token's rows being its own: 7,495 tokens, 0.13 s → 0.01
@@ -732,8 +840,9 @@ impl<'a> Engine<'a> {
                     sc.spawn(move || {
                         for (k, o) in part.chunks_mut(N).enumerate() {
                             let at = pos0 + w * per + k;
-                            let prev: Vec<Option<i64>> = (1..c.ple_gram).map(|back| at.checked_sub(back).map(|q| all[q])).collect();
-                            let pe: Vec<f32> = ple_rows(c, all[at], &prev).iter().flat_map(|r| rows(m, "per_layer_token_embd.weight", *r, 1)).collect();
+                            let pt = |t: i64| Engine::ple_tok(c, t);
+                            let prev: Vec<Option<i64>> = (1..c.ple_gram).map(|back| at.checked_sub(back).map(|q| pt(all[q]))).collect();
+                            let pe: Vec<f32> = ple_rows(c, pt(all[at]), &prev).iter().flat_map(|r| rows(m, "per_layer_token_embd.weight", *r, 1)).collect();
                             o.copy_from_slice(&pe);
                         }
                     });
@@ -743,27 +852,25 @@ impl<'a> Engine<'a> {
         } else {
             Vec::new()
         };
-        let scale = self.sh.freq.powf(-2.0 / self.sh.n_rot as f32);
-        // and the turns of the tokens' places, the same for every attention block
+        // and the turns of the cells' places, the same for every attention block
         let mut cs_all: Vec<f32> = Vec::with_capacity(n * 64);
         for i in 0..n {
-            let mut theta = (pos0 + i) as f32;
             let at = cs_all.len();
-            for _ in 0..self.sh.n_rot / 2 {
-                cs_all.extend([theta.cos(), theta.sin()]);
-                theta *= scale;
-            }
+            cs_all.extend(turns(self.places[pos0 + i], self.sh.n_rot, self.sh.freq, &self.sh.sections));
             cs_all.resize(at + 64, 0.0);
         }
         // Every expert of every block in the arena and the prompt in one stretch with no token the indexer picks
         // blocks for: the whole prompt in one command buffer, the experts grouped by the graphics processor
         // (FN_EGPU=0: block by block through the host, as below).
         let one = std::env::var("FN_EGPU").map_or(true, |v| v != "0") && std::env::var("FN_BPROF").is_err()
-            && all_held && self.arena.held() >= 512 * self.n_layer && self.arena.flying_len() == 0 && n <= cap
+            && all_held && self.arena.held() >= NE * self.n_layer && self.arena.flying_len() == 0 && n <= cap
             && self.tile_wide.is_none() && std::env::var("FN_TMIX").map_or(true, |v| v != "0")
             && (0..self.n_layer).all(|il| self.is_state(il) || !self.picks_blocks(il, pos0 + n - 1));
         if one {
             self.read_one(n, pos0, &ra, &xa, &inja, &ple_all, &cs_all);
+            if let Some(er) = &erows {
+                self.mtp_read(pos0, n, &ra, er);
+            }
             let r = get(&ra, (n - 1) * RW, RW);
             put(&self.r, 0, &r);
             if head {
@@ -886,13 +993,13 @@ impl<'a> Engine<'a> {
                 let b = self.bt.as_ref().unwrap();
                 // SAFETY: the buffers hold ten picks and twelve shares a token of the stretch, and the graphics processor is not at work
                 unsafe {
-                    std::ptr::copy_nonoverlapping(b.sel.contents() as *const u32, sel_all.as_mut_ptr().add(c0 * 10), nt * 10);
-                    std::ptr::copy_nonoverlapping(b.sw.contents() as *const f32, sw_all.as_mut_ptr().add(c0 * 12), nt * 12);
+                    std::ptr::copy_nonoverlapping(b.sel.contents() as *const u32, sel_all.as_mut_ptr().add(c0 * NU), nt * NU);
+                    std::ptr::copy_nonoverlapping(b.sw.contents() as *const f32, sw_all.as_mut_ptr().add(c0 * (NU + 2)), nt * (NU + 2));
                 }
                 if pipe {
                     // the stretch's experts asked for now, while there is room for all the block's so far at once
                     // (those of an earlier stretch must still be there when their turn comes)
-                    let mut ids: Vec<u32> = sel_all[c0 * 10..(c0 + nt) * 10].to_vec();
+                    let mut ids: Vec<u32> = sel_all[c0 * NU..(c0 + nt) * NU].to_vec();
                     ids.sort_unstable();
                     ids.dedup();
                     ids.retain(|e| !asked.contains(e));
@@ -926,7 +1033,7 @@ impl<'a> Engine<'a> {
                     // next one leaves what its experts do not take, and nothing where it has to go through them in
                     // passes; slots still being read into are not counted on)
                     let free = if ca != cb { self.arena.classes[cb].n } else if all.len() <= room { room - all.len() } else { 0 };
-                    let want: Vec<u32> = (0..512u32.min(free.saturating_sub(self.arena.flying_len()) as u32)).collect();
+                    let want: Vec<u32> = (0..(NE as u32).min(free.saturating_sub(self.arena.flying_len()) as u32)).collect();
                     self.read_experts += self.arena.prefetch(il + 1, &want);
                 }
             }
@@ -945,14 +1052,14 @@ impl<'a> Engine<'a> {
             let mut passes: Vec<(usize, usize, usize, Vec<u32>)> = Vec::new();
             for c0 in (0..n).step_by(ecap) {
                 let nt = ecap.min(n - c0);
-                let sel = &sel_all[c0 * 10..(c0 + nt) * 10];
+                let sel = &sel_all[c0 * NU..(c0 + nt) * NU];
                 let mut from = 0;
                 while from < nt {
                     let mut ids: Vec<u32> = Vec::new();
                     let mut have = [false; 512];
                     let mut to = from;
                     while to < nt {
-                        let new: Vec<u32> = sel[to * 10..to * 10 + 10].iter().filter(|e| !have[**e as usize]).cloned().collect();
+                        let new: Vec<u32> = sel[to * NU..to * NU + NU].iter().filter(|e| !have[**e as usize]).cloned().collect();
                         if ids.len() + new.len() > limit {
                             break;
                         }
@@ -970,9 +1077,9 @@ impl<'a> Engine<'a> {
             for pi in 0..passes.len() {
                 let (c0, from, to) = (passes[pi].0, passes[pi].1, passes[pi].2);
                 let nt = ecap.min(n - c0);
-                let sel = &sel_all[c0 * 10..(c0 + nt) * 10];
+                let sel = &sel_all[c0 * NU..(c0 + nt) * NU];
                 if from == 0 {
-                    put(&self.bt.as_ref().unwrap().sw, 0, &sw_all[c0 * 12..(c0 + nt) * 12]);
+                    put(&self.bt.as_ref().unwrap().sw, 0, &sw_all[c0 * (NU + 2)..(c0 + nt) * (NU + 2)]);
                 }
                 let (places, missed) = self.arena.ensure(il, &passes[pi].3);
                 self.read_experts += missed;
@@ -981,19 +1088,19 @@ impl<'a> Engine<'a> {
                     self.read_experts += self.arena.prefetch(il, &passes[pi + 1].3);
                 }
                 let ids = &passes[pi].3;
-                let mut ent: Vec<u32> = Vec::with_capacity((to - from) * 10);
-                let mut pos = vec![0u32; (to - from) * 10];
+                let mut ent: Vec<u32> = Vec::with_capacity((to - from) * NU);
+                let mut pos = vec![0u32; (to - from) * NU];
                 let mut groups: Vec<(crate::arena::Place, usize, usize)> = Vec::new();
                 let mut of: Vec<Vec<(usize, usize)>> = vec![Vec::new(); 512];
                 for i in from..to {
-                    for k in 0..10 {
-                        of[sel[i * 10 + k] as usize].push((i, k));
+                    for k in 0..NU {
+                        of[sel[i * NU + k] as usize].push((i, k));
                     }
                 }
                 for (x, e) in ids.iter().enumerate() {
                     let start = ent.len();
                     for (i, k) in &of[*e as usize] {
-                        pos[(i - from) * 10 + k] = ent.len() as u32;
+                        pos[(i - from) * NU + k] = ent.len() as u32;
                         ent.push((c0 + i) as u32);
                     }
                     groups.push((places[x], start, ent.len() - start));
@@ -1022,17 +1129,20 @@ impl<'a> Engine<'a> {
                 }
             }
             let last = n.saturating_sub(64);
-            let mut recent: Vec<u32> = sel_all[last * 10..].to_vec();
+            let mut recent: Vec<u32> = sel_all[last * NU..].to_vec();
             recent.sort_unstable();
             recent.dedup();
             keep.push(recent);
-            self.picks[il] = sel_all[(n - 1) * 10..].iter().map(|e| *e as usize).collect();
+            self.picks[il] = sel_all[(n - 1) * NU..].iter().map(|e| *e as usize).collect();
         }
         self.arena.settle_all();
         // (the first blocks' last: a prompt that follows wants the first blocks' experts first, so they are the
         // last given up)
         for (l, ids) in keep.iter().enumerate().rev() {
             self.arena.touch(l, ids);
+        }
+        if let Some(er) = &erows {
+            self.mtp_read(pos0, n, &ra, er);
         }
         // the last token's streams, in the decode path's own place for them: the head reads them there
         let r = get(&ra, (n - 1) * RW, RW);

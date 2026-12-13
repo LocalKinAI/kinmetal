@@ -256,14 +256,10 @@ fn finish(seat: &mut Seat, ended: bool) {
 fn say(run: &mut Run, tk: &tok::Tokenizer, id: u32) -> bool {
     run.written += 1;
     tk.bytes(id, &mut run.bytes);
-    let whole = match std::str::from_utf8(&run.bytes) {
-        Ok(_) => run.bytes.len(),
-        Err(e) => e.valid_up_to(),
-    };
-    if whole == 0 {
+    let piece = tok::whole(&mut run.bytes);
+    if piece.is_empty() {
         return !run.job.gone.load(Ordering::Relaxed);
     }
-    let piece: Vec<u8> = run.bytes.drain(..whole).collect();
     run.job.out.send(Event::Piece(piece)).is_ok() && !run.job.gone.load(Ordering::Relaxed)
 }
 

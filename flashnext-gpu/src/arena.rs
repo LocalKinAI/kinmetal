@@ -84,9 +84,11 @@ pub struct Arena {
     pub read_bytes: u64,
     pub read_s: f64,
     pub reads: u64,
-    /// (layer x 512 + expert) -> slot, or all ones: kept for the graphics processor's own look-ups in memory the
-    /// engine gives (null: not kept)
+    /// (layer x experts + expert) -> slot, or all ones: kept for the graphics processor's own look-ups in memory
+    /// the engine gives (null: not kept)
     pub smap: *mut u32,
+    /// a layer's experts (512 in Flash-Next, 256 in Qwen4)
+    pub n_exp: usize,
 }
 
 extern "C" {
@@ -108,10 +110,22 @@ pub fn in_memory(bytes: &[u8]) -> (usize, usize) {
     (v.iter().filter(|b| **b & 1 != 0).count(), v.len())
 }
 
+/// Whether the engine reads the file's drafting block (the block after the model's own that guesses the token
+/// after the next: llama.cpp's MTP): where the file has one (Qwen4's; Flash-Next's has none), unless FN_MTP=0.
+/// (Replies the same bit for bit; on the M3 Ultra 12 chats 87 → 98 tok/s, the M5 Max 114 → 126.)
+pub fn drafts(m: &Model) -> bool {
+    let n = flashnext::refmodel::n_layer(m);
+    std::env::var("FN_MTP").map_or(true, |v| v != "0") && m.tensor(&format!("blk.{n}.nextn.eh_proj.weight")).is_some()
+}
+/// The blocks whose experts the arena holds: the model's, and the drafting block (`drafts`).
+pub fn blocks(m: &Model) -> usize {
+    flashnext::refmodel::n_layer(m) + drafts(m) as usize
+}
+
 /// The layers' expert tensors and the classes of slot for an arena of `budget` bytes: every layer gets room
 /// for the same number of its experts.
 pub fn plan(m: &Model, budget: u64) -> (Vec<Layer>, Vec<Class>) {
-    let n_layer = m.uint("qwen4exp.block_count").expect("the model's layers") as usize;
+    let n_layer = blocks(m);
     let n_exp = m.uint("qwen4exp.expert_count").expect("the model's experts") as u64;
     let mut layers = Vec::new();
     let mut classes: Vec<Class> = Vec::new();
@@ -203,7 +217,8 @@ impl Arena {
             }
             (tx, done) = (Some(jtx), Some(drx));
         }
-        Arena { buf, layers, classes, bytes, map: HashMap::new(), slots: vec![(None, 0); n], lru, clock: 0, tx, done, flying: HashMap::new(), lookups: 0, hits: 0, read_bytes: 0, read_s: 0.0, reads: 0, smap: std::ptr::null_mut() }
+        let n_exp = m.uint("qwen4exp.expert_count").expect("the model's experts") as usize;
+        Arena { buf, layers, classes, bytes, map: HashMap::new(), slots: vec![(None, 0); n], lru, clock: 0, tx, done, flying: HashMap::new(), lookups: 0, hits: 0, read_bytes: 0, read_s: 0.0, reads: 0, smap: std::ptr::null_mut(), n_exp }
     }
 
     /// The experts `ids` of layer `l`, brought in if they are not there: where each lies, and how many were read.
@@ -231,7 +246,7 @@ impl Arena {
 
     /// The experts of layer `l` not in the arena (nor being read).
     pub fn missing(&self, l: usize) -> Vec<u32> {
-        (0..512u32).filter(|e| !self.map.contains_key(&(l as u16, *e as u16))).collect()
+        (0..self.n_exp as u32).filter(|e| !self.map.contains_key(&(l as u16, *e as u16))).collect()
     }
 
     /// How many slots are still being read into.
@@ -262,6 +277,8 @@ impl Arena {
         let (now, ci) = (self.clock, self.layers[l].class);
         let c = self.classes[ci].clone();
         assert!(ids.len() <= c.n, "an arena with {} slots for a layer's {} experts", c.n, ids.len());
+        // (an expert past the model's count would take another layer's place in the map the graphics processor reads)
+        assert!(ids.iter().all(|e| (*e as usize) < self.n_exp), "experts past the layer's {}: {ids:?}", self.n_exp);
         let mut places = Vec::with_capacity(ids.len());
         let (mut jobs, mut missed, mut asked) = (0usize, 0usize, 0u64);
         let t = std::time::Instant::now();
@@ -389,7 +406,7 @@ impl Arena {
     fn mark(&self, key: (u16, u16), slot: u32) {
         if !self.smap.is_null() {
             // SAFETY: the engine gave memory for every (layer, expert), and the graphics processor is not at work
-            unsafe { *self.smap.add(key.0 as usize * 512 + key.1 as usize) = slot };
+            unsafe { *self.smap.add(key.0 as usize * self.n_exp + key.1 as usize) = slot };
         }
     }
 

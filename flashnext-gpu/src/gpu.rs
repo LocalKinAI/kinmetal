@@ -1,7 +1,7 @@
 //! The graphics processor's side: the program (kernels.metal, with the i-quants' tables written in from
 //! flashnext's), weights wrapped where the file lies in memory, and the orders for a product.
 use flashnext::gguf::{self, Model, Tensor};
-use flashnext::grids::{IQ2S_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL};
+use flashnext::grids::{IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL};
 use metal::*;
 use std::collections::HashMap;
 
@@ -81,6 +81,8 @@ pub struct MN {
     pub units: [u32; 8],
     pub ooff: [u32; 8],
     pub xoff: [u32; 8],
+    pub tsx: u32,
+    pub tso: u32,
 }
 
 /// What `mvnb` is told (model.metal's MNB).
@@ -131,6 +133,17 @@ pub struct Wt {
     pub copied: bool,
 }
 
+impl Wt {
+    /// Rows `from..from + n` of the matrix: the same buffer from a later place. (Qwen4's file keeps some of the
+    /// engine's matrices one above the other in one: the query, key and value of a state layer over its gate,
+    /// beta over alpha, a mix's narrow down over its inject rows.)
+    pub fn rows_of(&self, from: usize, n: usize) -> Wt {
+        let rb = row_bytes(self.kind, self.cols);
+        assert!(from + n <= self.rows, "rows {from}..{} of a matrix of {}", from + n, self.rows);
+        Wt { buf: self.buf.clone(), off: self.off + (from * rb) as u64, kind: self.kind, rows: n, cols: self.cols, bytes: n * rb, copied: self.copied }
+    }
+}
+
 pub struct Gpu {
     pub dev: Device,
     pub queue: CommandQueue,
@@ -158,7 +171,18 @@ pub struct Gpu {
     lib4: Option<Library>,
     k4: std::cell::RefCell<HashMap<(&'static str, u32), ComputePipelineState>>,
     pub(crate) by_kind: bool,
+    /// tokens an order is run for at once (a token with the drafts after it: the grid's depth a token), 1 but
+    /// in such a pass; and how far apart a token's rows lie in each buffer that holds a row a token (by the
+    /// buffer, in bytes: every other buffer, the weights and kept keys, is the same for all)
+    pub tk: std::cell::Cell<u32>,
+    strides: std::cell::RefCell<HashMap<usize, u32>>,
 }
+
+/// The kernels that run for several tokens at once by the grid's depth (the others are written a token at a time).
+const BY_DEPTH: [&str; 12] = ["mvmix8", "mv", "mvn", "gateup2", "down2", "mvmix", "gnorm", "gnormw", "combine", "combnorm", "mvns", "mvmixs"];
+/// The orders a pass of several tokens runs a token the grid deep, and their kernels that read the depth as the
+/// token (kernels.metal: two kernels of one template each, the one for a token at a time as it was before).
+const DEEP: [(&str, &str); 12] = [("mvmix8", "mvmix8_deep"), ("mv", "mv_deep"), ("mvn", "mvn_deep"), ("gateup2", "gateup2_deep"), ("down2", "down2_deep"), ("mvmix", "mvmix_deep"), ("gnorm", "gnorm_deep"), ("gnormw", "gnormw_deep"), ("combine", "combine_deep"), ("combnorm", "combnorm_deep"), ("mvns", "mvns_deep"), ("mvmixs", "mvmixs_deep")];
 
 pub fn size(n: u64) -> MTLSize {
     MTLSize { width: n, height: 1, depth: 1 }
@@ -172,11 +196,14 @@ fn tables() -> String {
     }
     let list = |v: Vec<String>| v.join(",");
     format!(
-        "constant float KV[16] = {{{}}};\nconstant uint G3XXS[256] = {{{}}};\nconstant uint G3S[512] = {{{}}};\nconstant uint G2S[2048] = {{{}}};\n",
+        "constant float KV[16] = {{{}}};\nconstant uint G3XXS[256] = {{{}}};\nconstant uint G3S[512] = {{{}}};\nconstant uint G2S[2048] = {{{}}};\nconstant uint G2XXS[512] = {{{}}};\nconstant uint G2XS[1024] = {{{}}};\nconstant uint G1S[4096] = {{{}}};\n",
         list(KVALUES_IQ4NL.iter().map(|v| format!("{v}.0f")).collect()),
         list(IQ3XXS_GRID.iter().map(|v| format!("{v}u")).collect()),
         list(IQ3S_GRID.iter().map(|v| format!("{v}u")).collect()),
         list(IQ2S_GRID.iter().flat_map(|v| [format!("{}u", *v as u32), format!("{}u", (*v >> 32) as u32)]).collect()),
+        list(IQ2XXS_GRID.iter().flat_map(|v| [format!("{}u", *v as u32), format!("{}u", (*v >> 32) as u32)]).collect()),
+        list(IQ2XS_GRID.iter().flat_map(|v| [format!("{}u", *v as u32), format!("{}u", (*v >> 32) as u32)]).collect()),
+        list(IQ1S_GRID.iter().flat_map(|v| [format!("{}u", *v as u32), format!("{}u", (*v >> 32) as u32)]).collect()),
     )
 }
 
@@ -187,17 +214,19 @@ impl Gpu {
         let lib = dev.new_library_with_source(&src, &CompileOptions::new()).unwrap_or_else(|e| panic!("the graphics processor's program: {e}"));
         let mut k = HashMap::new();
         let mut most = u64::MAX;
-        for name in ["mv", "mvt", "gateup", "down", "mvn", "gateup2", "down2", "gnorm", "mixmid", "mixout", "combine", "copyf", "conv", "delta", "aprep", "ascore", "asoft", "amix", "plegate", "pleconv", "mvmix", "combnorm", "egroup", "copyu", "plegateb", "pleconvb", "plering", "route", "gnormw", "mvnb", "shact", "egather", "eadd", "convb", "histb", "gnormb", "deltab", "aprepb", "ascoreb", "asoftb", "amixb", "ascorel", "asoftl", "amixl", "asl", "amixt", "asoftz", "agate", "ipool", "ichoose", "dattn", "dattn32", "dattn16", "dcomb"] {
-            if name == "route" || name == "gnormw" || name == "ichoose" || name == "dattn" {
-                let p = dev.new_compute_pipeline_state_with_function(&lib.get_function(name, None).unwrap()).unwrap();
-                assert!(p.max_total_threads_per_threadgroup() >= 1024, "{name}: a threadgroup of 1024 threads is not allowed");
-                k.insert(name, p);
-                continue;
+        for name in ["mv", "mvt", "gateup", "down", "mvn", "gateup2", "down2", "gnorm", "mixmid", "mixout", "combine", "copyf", "conv", "delta", "aprep", "ascore", "asoft", "amix", "plegate", "pleconv", "mvmix", "combnorm", "egroup", "copyu", "plegateb", "pleconvb", "plering", "route", "gnormw", "mvnb", "shact", "egather", "eadd", "convb", "histb", "gnormb", "deltab", "aprepb", "ascoreb", "asoftb", "amixb", "ascorel", "asoftl", "amixl", "asl", "amixt", "asoftz", "agate", "ipool", "ichoose", "dattn", "dattn32", "dattn16", "dcomb", "convk", "mtpin", "deltao", "mvns", "mvmixs", "mvq6two", "mvmix8"] {
+            // (the orders that also run a pass of several tokens: their kernel for it beside)
+            let deep = DEEP.iter().find(|(n, _)| *n == name).map(|(_, d)| *d);
+            for key in [Some(name), deep].into_iter().flatten() {
+                let p = dev.new_compute_pipeline_state_with_function(&lib.get_function(key, None).unwrap()).unwrap();
+                if ["route", "gnormw", "ichoose", "dattn", "mtpin"].contains(&name) {
+                    assert!(p.max_total_threads_per_threadgroup() >= 1024, "{name}: a threadgroup of 1024 threads is not allowed");
+                } else {
+                    assert!(p.thread_execution_width() == 32, "{name}: groups of {} threads, and the kernels share a row among 32", p.thread_execution_width());
+                    most = most.min(p.max_total_threads_per_threadgroup());
+                }
+                k.insert(key, p);
             }
-            let p = dev.new_compute_pipeline_state_with_function(&lib.get_function(name, None).unwrap()).unwrap();
-            assert!(p.thread_execution_width() == 32, "{name}: groups of {} threads, and the kernels share a row among 32", p.thread_execution_width());
-            most = most.min(p.max_total_threads_per_threadgroup());
-            k.insert(name, p);
         }
         // A threadgroup larger than a kernel allows is not run and nothing says so (Strata's #2323): the size is
         // taken from what the kernels allow, and every order checks it again (`fits`). (Two groups of 32: on the
@@ -244,7 +273,7 @@ impl Gpu {
         }
         let made_for_half = ["M5", "M6", "A19", "A20"].iter().any(|n| dev.name().contains(n));
         let half = gemm_on && std::env::var("FN_HALF").map_or(made_for_half, |v| v == "1");
-        Gpu { queue: dev.new_command_queue(), dev, k, sgs, page, flag, orders: std::cell::Cell::new(0), gemm_on, half, hx: std::cell::RefCell::new(None), kpart: std::cell::RefCell::new(None), lib4: lib4_kept, k4: std::cell::RefCell::new(HashMap::new()), by_kind: std::env::var("FN_KIND").map_or(false, |v| v == "1") }
+        Gpu { queue: dev.new_command_queue(), dev, k, sgs, page, flag, orders: std::cell::Cell::new(0), gemm_on, half, hx: std::cell::RefCell::new(None), kpart: std::cell::RefCell::new(None), lib4: lib4_kept, k4: std::cell::RefCell::new(HashMap::new()), by_kind: std::env::var("FN_KIND").map_or(false, |v| v == "1"), tk: std::cell::Cell::new(1), strides: std::cell::RefCell::new(HashMap::new()) }
     }
 
     pub fn name(&self) -> String {
@@ -294,9 +323,41 @@ impl Gpu {
         unsafe { std::slice::from_raw_parts(b.contents() as *const f32, n) }.to_vec()
     }
 
-    fn rows(&self, enc: &ComputeCommandEncoderRef, kernel: &str, n: usize, rps: u64) {
+    /// A product's pipeline: the one that reads the grid's depth as the token in a pass of several tokens. (Not a
+    /// kernel that reads each row once for both tokens of a pass of two: written for mv, mvn and mvmix, the same
+    /// bit for bit, a pass took 17.5 ms against 16.5.)
+    fn deep<'a>(&self, kernel: &'a str) -> &'a str {
+        if self.tk.get() > 1 {
+            DEEP.iter().find(|(n, _)| *n == kernel).map_or(kernel, |(_, d)| *d)
+        } else {
+            kernel
+        }
+    }
+
+    fn rows(&self, enc: &ComputeCommandEncoderRef, kernel: &'static str, n: usize, rps: u64) {
+        let kernel = self.deep(kernel);
         self.fits(kernel, 32 * self.sgs);
-        enc.dispatch_thread_groups(size((n as u64).div_ceil(self.sgs * rps)), size(32 * self.sgs));
+        // (a pass of several tokens: a token the grid deep)
+        enc.dispatch_thread_groups(MTLSize { width: (n as u64).div_ceil(self.sgs * rps), height: 1, depth: self.tk.get() as u64 }, size(32 * self.sgs));
+    }
+
+    /// A buffer that holds a row a token, its rows `bytes` apart (for passes of several tokens).
+    pub fn by_token(&self, b: &Buffer, bytes: usize) {
+        self.strides.borrow_mut().insert(foreign_types::ForeignType::as_ptr(b) as usize, bytes as u32);
+    }
+    /// In a pass of several tokens: each buffer's distance between tokens' rows, by the place it is bound at
+    /// (buffers.0), as the kernels read it at 29.
+    fn depth(&self, enc: &ComputeCommandEncoderRef, kernel: &str, bufs: &[(u64, &Buffer)]) {
+        if self.tk.get() <= 1 {
+            return;
+        }
+        assert!(BY_DEPTH.contains(&kernel), "{kernel} is written a token at a time");
+        let st = self.strides.borrow();
+        let mut ts = [0u32; 32];
+        for (at, b) in bufs {
+            ts[*at as usize] = st.get(&(foreign_types::ForeignType::as_ptr(*b) as usize)).copied().unwrap_or(0);
+        }
+        enc.set_bytes(29, 128, ts.as_ptr() as *const _);
     }
 
     /// out[ooff..] (+)= rows `rows` of w (from `base` bytes into it) . x. `threads`: a thread to a row instead
@@ -315,8 +376,10 @@ impl Gpu {
         // tensors of a token take 1.67 ms so and 2.94 ms with a thread to a row)
         let by_thread = threads.unwrap_or(false);
         let kernel = if by_thread { "mvt" } else { "mv" };
+        assert!(!by_thread || self.tk.get() == 1);
+        self.depth(enc, kernel, &[(2, x.0), (3, out)]);
         self.orders.set(self.orders.get() + 1);
-        enc.set_compute_pipeline_state(&self.k[kernel]);
+        enc.set_compute_pipeline_state(&self.k[self.deep(kernel)]);
         enc.set_bytes(0, std::mem::size_of::<P>() as u64, &p as *const P as *const _);
         enc.set_buffer(30, Some(&self.flag), 0);
         enc.set_buffer(1, Some(&w.buf), w.off + base);
@@ -331,11 +394,38 @@ impl Gpu {
         }
     }
 
+    /// `mv` of a whole Q6_K matrix in a pass of two tokens, each row read once for both (kernels.metal's mvq6two):
+    /// the same to the bit as mv_deep. False (nothing written) where it does not apply.
+    pub fn mv_two(&self, enc: &ComputeCommandEncoderRef, w: &Wt, x: &Buffer, out: &Buffer) -> bool {
+        if self.tk.get() != 2 || w.kind != 14 || std::env::var("FN_TWO").map_or(false, |v| v == "0") {
+            return false;
+        }
+        let p = P { kind: w.kind, rows: w.rows as u32, rowb: row_bytes(w.kind, w.cols) as u32, units: row_units(w.kind, w.cols) as u32, sgs: self.sgs as u32, rps: 1, ..P::default() };
+        let st = self.strides.borrow();
+        let of = |b: &Buffer| st.get(&(foreign_types::ForeignType::as_ptr(b) as usize)).copied().unwrap_or(0);
+        let mut ts = [0u32; 32];
+        (ts[2], ts[3]) = (of(x), of(out));
+        assert!(ts[2] > 0 && ts[3] > 0, "a pass of two's vector and result a token apart");
+        drop(st);
+        self.orders.set(self.orders.get() + 1);
+        enc.set_compute_pipeline_state(&self.k["mvq6two"]);
+        enc.set_bytes(0, std::mem::size_of::<P>() as u64, &p as *const P as *const _);
+        enc.set_bytes(29, 128, ts.as_ptr() as *const _);
+        enc.set_buffer(30, Some(&self.flag), 0);
+        enc.set_buffer(1, Some(&w.buf), w.off);
+        enc.set_buffer(2, Some(x), 0);
+        enc.set_buffer(3, Some(out), 0);
+        self.fits("mvq6two", 32 * self.sgs);
+        enc.dispatch_thread_groups(MTLSize { width: (w.rows as u64).div_ceil(self.sgs), height: 1, depth: 1 }, size(32 * self.sgs));
+        true
+    }
+
     /// A mix's up product and its end (kernels.metal's mvmix): `xn` the normed streams, `lo` the middle, → `x`.
     pub fn mvmix(&self, enc: &ComputeCommandEncoderRef, up: &Wt, lo: &Buffer, xn: &Buffer, x: &Buffer, n: usize, hc: usize) {
         let p = P { kind: up.kind, rowb: row_bytes(up.kind, up.cols) as u32, units: row_units(up.kind, up.cols) as u32, sgs: self.sgs as u32, n_used: hc as u32, ff: n as u32, ..P::default() };
+        self.depth(enc, "mvmix", &[(2, lo), (3, xn), (4, x)]);
         self.orders.set(self.orders.get() + 1);
-        enc.set_compute_pipeline_state(&self.k["mvmix"]);
+        enc.set_compute_pipeline_state(&self.k[self.deep("mvmix")]);
         enc.set_bytes(0, std::mem::size_of::<P>() as u64, &p as *const P as *const _);
         enc.set_buffer(30, Some(&self.flag), 0);
         enc.set_buffer(1, Some(&up.buf), up.off);
@@ -387,9 +477,14 @@ impl Gpu {
     /// `mvn` with the kernel's flags said (4 | hc << 8: the first matrix's results through a mix's middle).
     pub fn mvn_flags(&self, enc: &ComputeCommandEncoderRef, ws: &[(&Wt, usize, usize)], x: &Buffer, out: &Buffer, flags: u32, rps: u64) {
         assert!(!ws.is_empty() && ws.len() <= 8 && ws.iter().all(|w| w.2 % 4 == 0));
-        let mut p = MN { n: ws.len() as u32, sgs: self.sgs as u32, rps: rps as u32, flags, ..MN::default() };
+        let mut p = MN { n: ws.len() as u32, sgs: self.sgs as u32, rps: rps as u32, flags: flags, ..MN::default() };
+        if self.tk.get() > 1 {
+            let st = self.strides.borrow();
+            let of = |b: &Buffer| st.get(&(foreign_types::ForeignType::as_ptr(b) as usize)).copied().unwrap_or(0);
+            (p.tsx, p.tso) = (of(x), of(out));
+        }
         self.orders.set(self.orders.get() + 1);
-        enc.set_compute_pipeline_state(&self.k["mvn"]);
+        enc.set_compute_pipeline_state(&self.k[self.deep("mvn")]);
         enc.set_buffer(30, Some(&self.flag), 0);
         for j in 0..8 {
             // (a place no matrix is given to is bound all the same, to the first one's: the kernel never reads it)
@@ -403,6 +498,76 @@ impl Gpu {
         enc.set_buffer(9, Some(x), 0);
         enc.set_buffer(10, Some(out), 0);
         self.rows(enc, "mvn", ws.iter().map(|w| w.0.rows).sum(), rps);
+    }
+
+    /// `mvn_flags` for matrices of few long rows (kernels.metal's mvns): a threadgroup to a row, its groups of 32
+    /// sharing the row's units (as many groups as a thread has units, eight at most). The same to the bit.
+    pub fn mvns_flags(&self, enc: &ComputeCommandEncoderRef, ws: &[(&Wt, usize, usize)], x: &Buffer, out: &Buffer, flags: u32) {
+        assert!(!ws.is_empty() && ws.len() <= 8 && ws.iter().all(|w| w.2 % 4 == 0));
+        let per = ws.iter().map(|w| row_units(w.0.kind, w.0.cols).div_ceil(32)).max().unwrap();
+        assert!(per <= 32, "a row of more than 1,024 units");
+        let groups = per.clamp(1, 8) as u64;
+        let mut p = MN { n: ws.len() as u32, sgs: groups as u32, rps: 1, flags, ..MN::default() };
+        if self.tk.get() > 1 {
+            let st = self.strides.borrow();
+            let of = |b: &Buffer| st.get(&(foreign_types::ForeignType::as_ptr(b) as usize)).copied().unwrap_or(0);
+            (p.tsx, p.tso) = (of(x), of(out));
+        }
+        self.orders.set(self.orders.get() + 1);
+        let kernel = self.deep("mvns");
+        enc.set_compute_pipeline_state(&self.k[kernel]);
+        enc.set_buffer(30, Some(&self.flag), 0);
+        for j in 0..8 {
+            let (w, ooff, xoff) = ws[j.min(ws.len() - 1)];
+            if j < ws.len() {
+                (p.rows[j], p.kind[j], p.rowb[j], p.units[j], p.ooff[j], p.xoff[j]) = (w.rows as u32, w.kind, row_bytes(w.kind, w.cols) as u32, row_units(w.kind, w.cols) as u32, ooff as u32, (xoff / 4) as u32);
+            }
+            enc.set_buffer(1 + j as u64, Some(&w.buf), w.off);
+        }
+        enc.set_bytes(0, std::mem::size_of::<MN>() as u64, &p as *const MN as *const _);
+        enc.set_buffer(9, Some(x), 0);
+        enc.set_buffer(10, Some(out), 0);
+        self.fits(kernel, 32 * groups);
+        let rows: usize = ws.iter().map(|w| w.0.rows).sum();
+        enc.dispatch_thread_groups(MTLSize { width: rows as u64, height: 1, depth: self.tk.get() as u64 }, size(32 * groups));
+    }
+
+    /// `mvmix` with a group of 32 to each of a number's rows (model.metal's mvmixs): the same to the bit.
+    pub fn mvmixs(&self, enc: &ComputeCommandEncoderRef, up: &Wt, lo: &Buffer, xn: &Buffer, x: &Buffer, n: usize, hc: usize) {
+        let units = row_units(up.kind, up.cols);
+        if units <= 8 && hc <= 4 && std::env::var("FN_MIX8").map_or(true, |v| v != "0") {
+            // (a row of 8 units or fewer: 8 threads to it, a group of 32 to a number — kernels' mvmix8)
+            let per = std::env::var("FN_MIX8N").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).clamp(1, 32);
+            let p = P { kind: up.kind, rowb: row_bytes(up.kind, up.cols) as u32, units: units as u32, sgs: per as u32, n_used: hc as u32, ff: n as u32, ..P::default() };
+            self.depth(enc, "mvmix8", &[(2, lo), (3, xn), (4, x)]);
+            self.orders.set(self.orders.get() + 1);
+            let kernel = self.deep("mvmix8");
+            enc.set_compute_pipeline_state(&self.k[kernel]);
+            enc.set_bytes(0, std::mem::size_of::<P>() as u64, &p as *const P as *const _);
+            enc.set_buffer(30, Some(&self.flag), 0);
+            enc.set_buffer(1, Some(&up.buf), up.off);
+            enc.set_buffer(2, Some(lo), 0);
+            enc.set_buffer(3, Some(xn), 0);
+            enc.set_buffer(4, Some(x), 0);
+            self.fits(kernel, (32 * per) as u64);
+            enc.dispatch_thread_groups(MTLSize { width: n.div_ceil(per) as u64, height: 1, depth: self.tk.get() as u64 }, size((32 * per) as u64));
+            return;
+        }
+        let per = std::env::var("FN_MIXN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).max(1);
+        assert!(hc * per <= 32);
+        let p = P { kind: up.kind, rowb: row_bytes(up.kind, up.cols) as u32, units: row_units(up.kind, up.cols) as u32, sgs: (hc * per) as u32, rps: per as u32, n_used: hc as u32, ff: n as u32, ..P::default() };
+        self.depth(enc, "mvmixs", &[(2, lo), (3, xn), (4, x)]);
+        self.orders.set(self.orders.get() + 1);
+        let kernel = self.deep("mvmixs");
+        enc.set_compute_pipeline_state(&self.k[kernel]);
+        enc.set_bytes(0, std::mem::size_of::<P>() as u64, &p as *const P as *const _);
+        enc.set_buffer(30, Some(&self.flag), 0);
+        enc.set_buffer(1, Some(&up.buf), up.off);
+        enc.set_buffer(2, Some(lo), 0);
+        enc.set_buffer(3, Some(xn), 0);
+        enc.set_buffer(4, Some(x), 0);
+        self.fits(kernel, (32 * hc * per) as u64);
+        enc.dispatch_thread_groups(MTLSize { width: n.div_ceil(per) as u64, height: 1, depth: self.tk.get() as u64 }, size((32 * hc * per) as u64));
     }
 
     /// Up to eight matrices times the vectors of `nt` tokens as one order (model.metal's mvnb): each matrix with
@@ -440,7 +605,7 @@ impl Gpu {
     /// `gemm` for a matrix that is bytes somewhere in a buffer (an expert in the arena): its kind, rows and numbers to a row said.
     #[allow(clippy::too_many_arguments)]
     pub fn gemm_raw(&self, enc: &ComputeCommandEncoderRef, w: (&Buffer, u64), kind: u32, rows: usize, cols: usize, x: (&Buffer, usize, usize), out: &Buffer, ooff: usize, ostride: usize, nt: usize) {
-        assert!(cols % 32 == 0 && matches!(kind, 12 | 13 | 14 | 23 | 20 | 8 | 30 | 18 | 21 | 22 | 42), "a matrix the matrix products are not written for");
+        assert!(cols % 32 == 0 && matches!(kind, 12 | 13 | 14 | 23 | 20 | 8 | 30 | 18 | 21 | 22 | 42 | 16 | 17 | 29), "a matrix the matrix products are not written for");
         let tall = (rows as u64).div_ceil(64);
         // as many tokens to a group as leaves the graphics processor enough groups to be busy with (kinMetal's rule:
         // 64 with 32-bit numbers, 128 with 16-bit ones, each only while it leaves ~200 groups)
@@ -579,7 +744,7 @@ impl Gpu {
 
     #[allow(clippy::too_many_arguments)]
     fn gemm_e_set(&self, enc: &ComputeCommandEncoderRef, arena: &Buffer, tiles: (&Buffer, u64), part: u32, kind: u32, rows: usize, cols: usize, x: (&Buffer, usize), n_ent: usize, out: (&Buffer, usize, usize), per: usize) {
-        assert!(cols % 32 == 0 && matches!(kind, 12 | 13 | 14 | 23 | 20 | 8 | 30 | 18 | 21 | 22 | 42), "a matrix the matrix products are not written for");
+        assert!(cols % 32 == 0 && matches!(kind, 12 | 13 | 14 | 23 | 20 | 8 | 30 | 18 | 21 | 22 | 42 | 16 | 17 | 29), "a matrix the matrix products are not written for");
         let kernel = match (self.half, per) {
             (true, 64) => "gemm_e64h",
             (true, 32) => "gemm_e32h",
@@ -644,8 +809,9 @@ impl Gpu {
         assert!(gs.rows == ff && us.rows == ff && gs.cols == cols && us.cols == cols);
         let p = P { kind, rowb: row_bytes(kind, cols) as u32, units: row_units(kind, cols) as u32, flags: if raw { 2 } else { 0 }, sgs: self.sgs as u32, rps: rps as u32, n_used: n_used as u32, ff: ff as u32,
             kind2: gs.kind, rowb2: row_bytes(gs.kind, cols) as u32, units2: row_units(gs.kind, cols) as u32, pad0: us.kind, pad1: row_bytes(us.kind, cols) as u32, pad2: row_units(us.kind, cols) as u32, ..P::default() };
+        self.depth(enc, "gateup2", &[(3, off.0), (4, h.0), (5, act.0)]);
         self.orders.set(self.orders.get() + 1);
-        enc.set_compute_pipeline_state(&self.k["gateup2"]);
+        enc.set_compute_pipeline_state(&self.k[self.deep("gateup2")]);
         enc.set_buffer(30, Some(&self.flag), 0);
         enc.set_bytes(0, std::mem::size_of::<P>() as u64, &p as *const P as *const _);
         enc.set_buffer(1, Some(ge.0), ge.1);
@@ -671,8 +837,9 @@ impl Gpu {
         assert!(ds.rows == rows && ds.cols == ff);
         let p = P { kind: ds.kind, rowb: row_bytes(ds.kind, ff) as u32, units: row_units(ds.kind, ff) as u32, rows: rows as u32, flags: add as u32, ooff: ooff as u32, sgs: self.sgs as u32, rps: rps as u32, n_used: n_used as u32, ff: ff as u32,
             kind2: kind, rowb2: row_bytes(kind, ff) as u32, units2: row_units(kind, ff) as u32, ..P::default() };
+        self.depth(enc, "down2", &[(2, off.0), (3, act.0), (4, sw.0), (5, out)]);
         self.orders.set(self.orders.get() + 1);
-        enc.set_compute_pipeline_state(&self.k["down2"]);
+        enc.set_compute_pipeline_state(&self.k[self.deep("down2")]);
         enc.set_buffer(30, Some(&self.flag), 0);
         enc.set_bytes(0, std::mem::size_of::<P>() as u64, &p as *const P as *const _);
         enc.set_buffer(1, Some(de.0), de.1);
@@ -687,35 +854,44 @@ impl Gpu {
     /// One of model.metal's orders: its numbers, its buffers in turn (each with where it begins, in bytes), and
     /// either `n` groups of 32 threads (`groups`) or `n` threads.
     pub fn small(&self, enc: &ComputeCommandEncoderRef, kernel: &str, p: &S, bufs: &[(&Buffer, u64)], n: usize, groups: bool) {
+        let bound: Vec<(u64, &Buffer)> = bufs.iter().enumerate().map(|(i, (b, _))| (1 + i as u64, *b)).collect();
+        self.depth(enc, kernel, &bound);
+        let pipe = self.deep(kernel);
+        let z = self.tk.get() as u64;
         self.orders.set(self.orders.get() + 1);
-        enc.set_compute_pipeline_state(&self.k[kernel]);
+        enc.set_compute_pipeline_state(&self.k[pipe]);
         enc.set_bytes(0, std::mem::size_of::<S>() as u64, p as *const S as *const _);
         enc.set_buffer(30, Some(&self.flag), 0);
         for (i, (b, off)) in bufs.iter().enumerate() {
             enc.set_buffer(1 + i as u64, Some(b), *off);
         }
-        if kernel == "route" || kernel == "egroup" {
+        if kernel == "route" {
+            // (a group of 32 threads a token)
+            enc.dispatch_thread_groups(size(n as u64), size(32));
+            return;
+        }
+        if kernel == "egroup" {
             // (one threadgroup, a thread an expert)
             enc.dispatch_thread_groups(size(n as u64), size(512));
             return;
         }
         if kernel == "dattn" || kernel == "dattn32" || kernel == "dattn16" {
             // (a piece of cells and a key head a threadgroup of 256: n pieces, two key heads)
-            self.fits(kernel, 256);
+            self.fits(pipe, 256);
             enc.dispatch_thread_groups(MTLSize { width: n as u64, height: 2, depth: 1 }, size(256));
             return;
         }
-        if kernel == "gnormw" || kernel == "ichoose" || kernel == "combnorm" {
-            enc.dispatch_thread_groups(size(n as u64), size(1024));
+        if kernel == "gnormw" || kernel == "ichoose" || kernel == "combnorm" || kernel == "mtpin" {
+            enc.dispatch_thread_groups(MTLSize { width: n as u64, height: 1, depth: z }, size(1024));
             return;
         }
         if groups {
-            self.fits(kernel, 32);
-            enc.dispatch_thread_groups(size(n as u64), size(32));
+            self.fits(pipe, 32);
+            enc.dispatch_thread_groups(MTLSize { width: n as u64, height: 1, depth: z }, size(32));
         } else {
-            let per = self.k[kernel].max_total_threads_per_threadgroup().min(256);
-            self.fits(kernel, per);
-            enc.dispatch_threads(size(n as u64), size(per));
+            let per = self.k[pipe].max_total_threads_per_threadgroup().min(256);
+            self.fits(pipe, per);
+            enc.dispatch_threads(MTLSize { width: n as u64, height: 1, depth: z }, size(per));
         }
     }
 
